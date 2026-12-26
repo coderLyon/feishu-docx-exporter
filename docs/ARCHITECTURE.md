@@ -26,16 +26,18 @@ Packer.toBlob() → content script 建 blob URL → service-worker chrome.downlo
 面板显示结果路径
 ```
 
+点击工具栏图标时，后台用 `chrome.tabs.sendMessage` 联系当前标签页，无需保存长连接。每次导出使用独立的 `AbortController`。取消会停止后续请求、滚动和拼接，清理已开始的表格操作。提交浏览器下载后以 `chrome.downloads` 的状态为准，只有收到 `complete` 才报告保存成功。
+
 生成块树后，`content/capture.js` 读取对应的图片、内嵌表格和画板。渲染阶段按块 ID 取用资源。
 
 ## 二、模块地图
 
 | 文件 | 职责 |
 | --- | --- |
-| `content/index.js` | 入口：识别文档页、连后台 port、编排导出、挂载面板（隔离世界，靠 `data-fde-ready` 属性与 DOM 事件与外界通信） |
+| `content/index.js` | 入口：识别文档页、接收工具栏消息、编排和取消导出、挂载面板（隔离世界，靠 `data-fde-ready` 属性与 DOM 事件与外界通信） |
 | `content/ui.js` + `ui.css` | Shadow DOM 面板：选项 / 进度 / 结果，选项存 `localStorage['fde-options']` |
 | `content/capture.js` | 主动滚动以加载页面资源，关联块 ID，按需扫描补漏 |
-| `content/canvas-capture.js` | 直接读取画布，在块内滚动或截取多个视口，按 Word 版心切分长图 |
+| `content/canvas-capture.js` | 直接读取画布，在块内滚动或截取多个视口，将长图拼为完整图像 |
 | `core/api.js` | wiki 解析、client_vars 分页、统一请求（CSRF 双 header、错误归一化） |
 | `core/tree.js` | block_map → 块树 |
 | `core/text.js` | 富文本 attribs 解析（`*N` 属性引用、`+LEN` 36 进制长度、行内代码 `|N`） |

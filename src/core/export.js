@@ -8,7 +8,7 @@ import { injectOleObjects, injectXlsxObjects } from './ole/inject.js';
 import { buildXlsx } from './ole/xlsx.js';
 import { parseSheetHtml } from './sheet/grid.js';
 import { FONT_SCHEMES, PAGE_MARGINS, PAGE_SIZES, TYPO } from '../shared/constants.js';
-import { runPool } from '../shared/util.js';
+import { runPool, sanitizeXmlText } from '../shared/util.js';
 
 const MAX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 
@@ -61,7 +61,7 @@ function resourceBlockIds(root, byId) {
   return expected;
 }
 
-async function downloadAttachments(byId, attachments, report) {
+async function downloadAttachments(byId, attachments, report, signal) {
   const files = new Map();
   for (const node of byId.values()) {
     const file = node.data?.file;
@@ -71,8 +71,9 @@ async function downloadAttachments(byId, attachments, report) {
   }
 
   await runPool([...files.values()], 3, async (file) => {
+    signal?.throwIfAborted();
     try {
-      const response = await fetch(`/space/api/box/stream/download/all/${file.token}`, { credentials: 'include' });
+      const response = await fetch(`/space/api/box/stream/download/all/${file.token}`, { credentials: 'include', signal });
       if (!response.ok) {
         report.degraded.push(`· 附件 ${file.name} 下载返回 ${response.status}`);
         return;
@@ -89,18 +90,22 @@ async function downloadAttachments(byId, attachments, report) {
   });
 }
 
-export async function exportToDocx({ url, options, resources, collect, onProgress }) {
+export async function exportToDocx({ url, options, resources, collect, onProgress, signal }) {
   onProgress?.({ stage: 'resolve', percent: 5 });
 
-  const { node, doc } = await loadDocument({ url, onProgress });
+  const { node, doc } = await loadDocument({ url, onProgress, signal });
+  signal?.throwIfAborted();
+  node.title = sanitizeXmlText(node.title);
   const { root, byId } = buildBlockTree(doc);
+  if (!root) throw new Error('未找到文档正文，请确认页面类型和访问权限后重试');
   const expected = resourceBlockIds(root, byId);
   const report = { degraded: [], errors: [] };
   const attachments = new Map();
   const [collected] = await Promise.all([
     collect ? collect(expected) : resources,
-    downloadAttachments(byId, attachments, report),
+    downloadAttachments(byId, attachments, report, signal),
   ]);
+  signal?.throwIfAborted();
   resources = collected;
   onProgress?.({ stage: 'render', percent: 45, detail: node.title });
   if (resources?.liveSheetError) report.degraded.push(`· 表格读取失败：${resources.liveSheetError}`);
@@ -139,8 +144,9 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
   if (options.embedBitable !== false) {
     const nodes = [...byId.values()].filter((n) => n.type === 'bitable' && n.data?.token).slice(0, 5);
     for (const n of nodes) {
+      signal?.throwIfAborted();
       try {
-        const data = await fetchBitableClientVars({ token: n.data.token, viewId: n.data.view_id ?? '' });
+        const data = await fetchBitableClientVars({ token: n.data.token, viewId: n.data.view_id ?? '', signal });
         if (data) bitables.set(n.data.token, data);
       } catch (error) {
         report.degraded.push(`· 多维表格读取失败：${error?.message ?? error}`);
@@ -148,7 +154,8 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
     }
   }
 
-  const children = root ? renderNode(root, ctx, 0) : [];
+  signal?.throwIfAborted();
+  const children = renderNode(root, ctx, 0);
 
   const got = Object.fromEntries(Object.keys(expected).map((kind) => [kind,
     resources?.byBlock?.[kind]?.size ?? resources?.[`${kind}s`]?.length ?? 0,
@@ -166,6 +173,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
     options,
   });
 
+  signal?.throwIfAborted();
   let finalBlob = blob;
 
   // 内嵌表格 → Excel 对象：渲染期只登记任务，这里才异步生成 xlsx
@@ -173,6 +181,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
     onProgress?.({ stage: 'pack', percent: 90, detail: `正在生成 Excel 对象（${ctx.xlsxObjects.length} 个）` });
     const sheets = [];
     for (const task of ctx.xlsxObjects) {
+      signal?.throwIfAborted();
       try {
         const grid = parseSheetHtml(task.html, { maxRows: 500, maxCols: 100 });
         if (!grid) {
@@ -190,6 +199,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
         report.degraded.push(`· Excel 对象生成失败：${err?.message ?? err}`);
       }
     }
+    signal?.throwIfAborted();
     if (sheets.length) {
       try {
         const embedded = await injectXlsxObjects(finalBlob, sheets);
@@ -202,6 +212,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
     }
   }
 
+  signal?.throwIfAborted();
   if (ctx.oleObjects?.length) {
     onProgress?.({ stage: 'pack', percent: 95, detail: `正在嵌入附件（${ctx.oleObjects.length} 个）` });
     try {
@@ -211,7 +222,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
     }
   }
 
-  onProgress?.({ stage: 'done', percent: 100 });
+  signal?.throwIfAborted();
   return {
     blob: finalBlob,
     title: node.title || '未命名文档',
@@ -228,10 +239,10 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
 
 /** 生成安全文件名 */
 export function buildFilename(title) {
-  const clean = (title || '未命名文档')
+  const clean = sanitizeXmlText(title || '未命名文档')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 80);
+    .slice(0, 80).replace(/[\uD800-\uDBFF]$/, '');
   return `${clean || '未命名文档'}.docx`;
 }

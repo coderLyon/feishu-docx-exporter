@@ -217,6 +217,8 @@ async function main() {
     run('npm', ['run', 'test:capture'], { stream: true });
     stage = '构建';
     run(node, ['build.mjs', '--outdir', extension], { stream: true });
+    stage = '扩展离线验证';
+    run(node, ['tools/test-extension.mjs', extension], { stream: true });
     if (action !== 'check') {
       stage = '真实飞书验证';
       report.live = await verifyActualDoc({ config, extension, runDir, version });

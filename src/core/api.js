@@ -57,6 +57,7 @@ export async function requestJson(url, { method = 'GET', body, headers, signal }
   try {
     res = await fetch(url, init);
   } catch (error) {
+    signal?.throwIfAborted();
     throw new FeishuApiError(`网络请求失败: ${error.message}`, { url });
   }
   if (!res.ok) {
@@ -144,10 +145,13 @@ export async function resolveWikiNode(wikiToken, spaceId = '', signal) {
 export async function fetchDocxClientVars(
   { objToken, spaceId = '', containerId = '', limit = 500, signal, onPage } = {},
 ) {
+  if (!objToken) throw new FeishuApiError('缺少文档标识，请打开具体的飞书文档');
   const pages = [];
+  const seen = new Set();
   let cursor = '';
 
   for (let guard = 0; guard < 500; guard += 1) {
+    signal?.throwIfAborted();
     const qs = new URLSearchParams({ id: objToken, mode: '7', limit: String(limit) });
     if (cursor) qs.set('cursor', cursor);
     if (spaceId) qs.set('wiki_space_id', spaceId);
@@ -158,15 +162,20 @@ export async function fetchDocxClientVars(
 
     const json = await requestJson(`/space/api/docx/pages/client_vars?${qs}`, { signal });
     const data = json?.data ?? {};
+    if (!data.block_map || typeof data.block_map !== 'object' || Array.isArray(data.block_map)) {
+      throw new FeishuApiError('飞书未返回有效的正文数据，文档未读取完整，请刷新后重试');
+    }
     pages.push(data);
     onPage?.(data, pages.length);
 
-    if (!data.has_more || !data.cursor) break;
-    if (data.cursor === cursor) break; // 防御：游标不再推进
-    cursor = data.cursor;
+    if (!data.has_more) return pages;
+    if (!data.cursor || seen.has(String(data.cursor))) {
+      throw new FeishuApiError('飞书返回的分页标识缺失或重复，文档未读取完整，请刷新后重试');
+    }
+    cursor = String(data.cursor);
+    seen.add(cursor);
   }
-
-  return pages;
+  throw new FeishuApiError('文档超过 500 页数据的读取上限，请分成较小的文档后导出');
 }
 
 /** 把分页结果合并为单一文档数据 */
@@ -232,8 +241,8 @@ function extractPageTitle(doc) {
 
 export async function loadDocument({ url = location.href, signal, onProgress } = {}) {
   const target = parseDocUrl(url);
+  if (target.kind === 'sheet') throw new FeishuApiError('仅支持导出文档中的内嵌表格，请打开对应的飞书文档');
   onProgress?.({ stage: 'resolve', detail: target.kind });
-
 
   let node;
   if (target.kind === 'wiki') {

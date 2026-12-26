@@ -1,4 +1,4 @@
-/** 扩展入口：识别文档页、连接后台、按需弹出导出面板并编排导出 */
+/** 扩展入口：识别文档页、按需弹出导出面板并编排导出 */
 import { parseDocUrl } from '../core/api.js';
 import { collectResources } from './capture.js';
 import { buildFilename, exportToDocx } from '../core/export.js';
@@ -8,12 +8,11 @@ import { ExportPanel } from './ui.js';
 const MOUNT_ID = 'fde-export-mount';
 
 let panel = null;
-let port = null;
+let activeExport = null;
 
 function isDocPage() {
   try {
-    parseDocUrl(location.href);
-    return true;
+    return parseDocUrl(location.href).kind !== 'sheet';
   } catch {
     return false;
   }
@@ -28,38 +27,45 @@ function ensurePanel() {
 
   panel = new ExportPanel(mount, {
     onExport: (options) => runExport(panel, options),
-    onCancel: () => {},
+    onCancel: () => {
+      if (!activeExport || activeExport.saving) return;
+      activeExport.controller.abort();
+      panel.setProgress({ stage: 'cancel' });
+    },
   });
   return panel;
 }
 
 /** 供工具栏图标点击调用：显示/隐藏面板 */
 function togglePanel() {
-  if (!isDocPage()) {
-    try {
-      port?.postMessage({ type: 'not-doc-page' });
-    } catch {
-      /* 忽略 */
-    }
-    return;
-  }
+  resetOnNavigation();
+  if (!isDocPage()) return false;
   const target = ensurePanel();
-  if (!target) return;
+  if (!target) return false;
   target.setVisible(!target.visible);
+  return true;
 }
 
 async function runExport(currentPanel, options) {
+  if (activeExport) return;
   const url = location.href;
+  const task = { controller: new AbortController(), saving: false };
+  activeExport = task;
+  const { signal } = task.controller;
   currentPanel.setState({ mode: 'busy', visible: true, progress: { percent: 2, stage: 'resolve' } });
 
   try {
+    clearLastResult();
     const exported = await exportToDocx({
+      signal,
       url,
       options,
       collect: (expected) => collectResources({
+        signal,
         expected,
         options,
         onProgress: (info) => {
+          if (signal.aborted) return;
           if (info.stage === 'scroll') {
             const ratio = Math.max(0, Math.min(1, info.loaded / info.total));
             currentPanel.setProgress({ stage: 'scroll', percent: 8 + Math.round(ratio * 30) });
@@ -69,14 +75,13 @@ async function runExport(currentPanel, options) {
         },
       }),
       onProgress: (info) => {
-        if (info?.stage) currentPanel.setProgress(info);
+        if (!signal.aborted && info?.stage) currentPanel.setProgress(info);
       },
     });
-    if (new URL(location.href).pathname !== new URL(url).pathname) {
-      throw new Error('导出期间切换了文档，请在目标页面重新导出');
-    }
-
-    currentPanel.setProgress({ stage: 'pack', percent: 96 });
+    resetOnNavigation();
+    signal.throwIfAborted();
+    task.saving = true;
+    currentPanel.setProgress({ stage: 'save', percent: 98 });
 
     const filename = buildFilename(exported.title);
     // 防御：任何后处理（OLE/zip 重打包）都可能把 MIME 换成 application/zip，
@@ -84,35 +89,26 @@ async function runExport(currentPanel, options) {
     const docxBlob = new Blob([exported.blob], { type: DOCX_MIME });
     const objectUrl = URL.createObjectURL(docxBlob);
 
-    // 优先走 chrome.downloads（可拿到绝对路径）；失败则在页面里直接触发下载
-    let saved = null;
+    let saved;
     try {
-      saved = await chrome.runtime.sendMessage({
-        type: 'save-docx',
-        url: objectUrl,
-        filename,
-      });
+      saved = await chrome.runtime.sendMessage({ type: 'save-docx', url: objectUrl, filename });
     } catch {
-      saved = null;
+      throw new Error('无法确认下载状态，请检查浏览器下载列表并刷新文档页面');
+    } finally {
+      URL.revokeObjectURL(objectUrl);
     }
+    resetOnNavigation();
+    signal.throwIfAborted();
+    if (!saved?.ok) throw new Error(saved?.error || '未收到下载结果，请检查浏览器下载列表');
 
-    if (!saved?.ok) {
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-    }
-
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
-
+    const savedName = saved.path?.split(/[\\/]/).pop();
+    const actualName = /\.docx$/i.test(savedName) ? savedName : filename;
     currentPanel.setState({
       mode: 'result',
       visible: true,
       result: {
-        filename,
-        path: saved?.path ?? '',
+        filename: actualName,
+        path: saved.path ?? '',
         size: exported.blob.size,
         report: exported.report,
         stats: exported.stats,
@@ -126,7 +122,7 @@ async function runExport(currentPanel, options) {
         JSON.stringify({
           ok: true,
           at: Date.now(),
-          filename,
+          filename: actualName,
           size: exported.blob.size,
           stats: exported.stats,
           degraded: exported.report?.degraded ?? [],
@@ -137,6 +133,11 @@ async function runExport(currentPanel, options) {
       /* 配额不足时忽略 */
     }
   } catch (error) {
+    if (signal.aborted) {
+      if (currentPanel === panel) currentPanel.setState({ mode: 'panel', progress: null, result: null });
+      return;
+    }
+    task.controller.abort();
     console.error('[fde] 导出失败', error);
     try {
       localStorage.setItem('fde-last-run', JSON.stringify({ ok: false, at: Date.now(), error: String(error.message ?? error) }));
@@ -144,42 +145,41 @@ async function runExport(currentPanel, options) {
       /* 忽略 */
     }
     currentPanel.setState({ mode: 'error', visible: true, error: String(error.message ?? error) });
+  } finally {
+    if (activeExport === task) activeExport = null;
   }
 }
 
-/** 与后台建立长连接，接收工具栏图标点击 */
-function connectPort() {
+function clearLastResult() {
   try {
-    port = chrome.runtime.connect({ name: 'fde-panel' });
-    port.onMessage.addListener((message) => {
-      if (message?.type === 'toggle-panel') togglePanel();
-    });
-    port.onDisconnect.addListener(() => {
-      port = null;
-      // 后台重启后重连
-      setTimeout(connectPort, 1000);
-    });
+    localStorage.removeItem('fde-last-run');
   } catch {
-    /* 忽略 */
+    // 禁用网页存储时仍可导出。
   }
 }
 
-connectPort();
+globalThis.chrome?.runtime?.onMessage?.addListener((message, sender, respond) => {
+  if (message?.type === 'toggle-panel') respond({ ok: togglePanel() });
+});
 
 // DOM 是各世界共享的，打个标记便于外部确认 content script 是否已注入
 document.documentElement.setAttribute('data-fde-ready', '1');
 
-// 飞书是 SPA，路由切换后清掉旧面板，下次点击图标会重新挂载
-let lastUrl = location.href;
-setInterval(() => {
-  if (location.href === lastUrl) return;
-  lastUrl = location.href;
-  if (!isDocPage() && panel) {
-    panel.destroy();
-    document.getElementById(MOUNT_ID)?.remove();
-    panel = null;
-  }
-}, 1500);
+// 飞书文档内的锚点或查询参数不影响导出。跨文档时销毁旧结果并停止尚未提交的下载。
+let lastPath = location.pathname;
+function resetOnNavigation() {
+  if (location.pathname === lastPath) return;
+  lastPath = location.pathname;
+  if (!panel) return;
+  activeExport?.controller.abort();
+  activeExport = null;
+  panel.destroy();
+  document.getElementById(MOUNT_ID)?.remove();
+  panel = null;
+}
+
+if (window.navigation) window.navigation.addEventListener('currententrychange', resetOnNavigation);
+else setInterval(resetOnNavigation, 500);
 
 // 供自动化测试调用
 window.__fdeToggle = togglePanel;

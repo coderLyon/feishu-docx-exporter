@@ -36,10 +36,12 @@ npm run workflow -- login
 | 命令 | 用途 |
 | --- | --- |
 | `npm run watch` | 保存源码时构建开发扩展。 |
-| `npm run workflow -- check` | 执行离线 Word 断言、Chromium 采集回归和构建。 |
+| `npm run workflow -- check` | 执行离线 Word 断言、Chromium 采集回归、构建和扩展端到端测试。 |
 | `npm run workflow -- verify` | 通过 Chrome 扩展按钮打开指定真实文档，导出并验证 Word，然后打包。 |
 | `npm run workflow -- release --dry-run` | 跑完整验证和打包，查询 GitHub 上的同版本 Release。有安装包时下载并比较内容。 |
 | `npm run workflow -- version 1.3.1` | 同步 npm 和 Chrome 扩展的版本号。更新日志记录在 `docs/CHANGELOG.md`。 |
+
+离线扩展测试使用独立的 Chromium 配置，将所有页面请求拦截在本机。它通过工具栏按钮打开扩展，检查异常分页、取消、文档切换、浏览器拒绝下载、同名保存与 DOCX 内容。可用 `npm run test:extension -- <扩展目录>` 单独复测已构建的扩展，默认目录是 `dist/`。
 
 真实验证会使用飞书 CLI 获取标题和资源数量，再与扩展实际下载的 Word 文件核对。验证同时检查标题缩进、每张图片的版心尺寸、附件对象和从点击到完成的用时。LibreOffice 会打开文件并生成 PDF。默认通过无界面的 Chrome 执行，添加 `--headed` 可观察浏览器画面。Windows 版 Word 中的 Excel 对象激活可使用项目已有的 Office 验证脚本。
 

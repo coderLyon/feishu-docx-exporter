@@ -168,6 +168,15 @@ try {
         seams.virtualSheet = await Promise.all([556, 1004, 1452].map((y) => sample(resource, 130, y)));
       }
     }
+    // 在双轴滚动中的长表上取消，应立即退出下一轮拼接并恢复两层滚动位置。
+    const controller = new AbortController();
+    grid.addEventListener('scroll', () => controller.abort(), { once: true });
+    try {
+      await capture.captureCanvasBlock(grid.parentElement, scroller, { deadline, sheet: true, signal: controller.signal });
+      throw new Error('取消采集后仍返回了结果');
+    } catch (error) {
+      if (error.name !== 'AbortError') throw error;
+    }
     return { data, seams, scroll: [scroller.scrollTop, grid.scrollLeft, grid.scrollTop] };
   });
   assert.deepEqual(result.data, [
@@ -181,7 +190,7 @@ try {
     virtualSheet: [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
   });
   assert.deepEqual(result.scroll, [97, 17, 22]);
-  console.log('完整画板、视口拼接、双轴表格、长表行高重绘、拼接处像素和滚动恢复通过 Chromium 回归测试');
+  console.log('完整画板、视口拼接、双轴表格、长表行高重绘、拼接处像素、取消及滚动恢复通过 Chromium 回归测试');
 } finally {
   await browser.close();
 }

@@ -44,8 +44,6 @@ window.chrome.runtime = {
       return { ok: false, error: String(error?.message ?? error) };
     }
   },
-  // 面板改为点图标弹出，测试里用 connect 的桩 + __fdeToggle 模拟
-  connect: () => ({ onMessage: () => {}, onDisconnect: () => {}, postMessage: () => {} }),
 };
 `;
 

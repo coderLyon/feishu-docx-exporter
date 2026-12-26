@@ -26,7 +26,8 @@
 
 /* ---------- 面板 ---------- */
 .fde-panel {
-  width: 300px;
+  width: min(300px, calc(100vw - 40px));
+  overflow-wrap: anywhere;
   padding: 0;
   border-radius: 14px;
   overflow: hidden;
@@ -180,6 +181,15 @@
   font-weight: 600;
   cursor: pointer;
   transition: filter 0.16s ease, transform 0.16s ease;
+}
+
+.fde-foot[hidden] {
+  display: none;
+}
+
+.fde-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .fde-btn:hover {

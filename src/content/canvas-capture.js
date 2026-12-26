@@ -113,7 +113,7 @@ function tileSpans(length, viewport) {
   return offsets.map((offset, i) => ({ offset, start: cuts[i - 1] ?? 0, end: cuts[i] ?? length }));
 }
 
-async function stitchTiles(width, height, viewWidth, viewHeight, readTile, deadline) {
+async function stitchTiles(width, height, viewWidth, viewHeight, readTile, deadline, signal) {
   if (Math.min(width, height, viewWidth, viewHeight) < 20) return null;
   const xs = tileSpans(width, viewWidth);
   const ys = tileSpans(height, viewHeight);
@@ -122,6 +122,7 @@ async function stitchTiles(width, height, viewWidth, viewHeight, readTile, deadl
   const output = paintOutput(width, height);
   for (const row of ys) {
     for (const col of xs) {
+      signal?.throwIfAborted();
       if (Date.now() > deadline) return null;
       const frame = await readTile(col.offset, row.offset);
       if (!frame) return null;
@@ -134,9 +135,10 @@ async function stitchTiles(width, height, viewWidth, viewHeight, readTile, deadl
 }
 
 let lastScreenshotAt = 0;
-async function screenshot(deadline) {
+async function screenshot(deadline, signal) {
   // Chrome 限制每秒两次 captureVisibleTab。
   await sleep(Math.max(0, 550 - (Date.now() - lastScreenshotAt)));
+  signal?.throwIfAborted();
   if (Date.now() >= deadline) return null;
   lastScreenshotAt = Date.now();
   const panel = document.getElementById('fde-export-mount');
@@ -165,7 +167,7 @@ function clipScreenshot(image, rect) {
   return crop;
 }
 
-async function stitchLocal(canvas, scroller, deadline, preferCanvas) {
+async function stitchLocal(canvas, scroller, deadline, preferCanvas, signal) {
   const { scrollWidth, scrollHeight, clientWidth, clientHeight, scrollTop, scrollLeft } = scroller;
   try {
     return await stitchTiles(scrollWidth, scrollHeight, clientWidth, clientHeight, async (x, y) => {
@@ -178,7 +180,7 @@ async function stitchLocal(canvas, scroller, deadline, preferCanvas) {
       if (!preferCanvas) {
         if (view.top < 0 || view.left < 0 || view.top + view.height > innerHeight + EPSILON ||
             view.left + view.width > innerWidth + EPSILON) return null;
-        const screenshotImage = await screenshot(deadline);
+        const screenshotImage = await screenshot(deadline, signal);
         if (!screenshotImage) return null;
         return { image: clipScreenshot(screenshotImage, view), x: actualX, y: actualY,
           width: view.width, height: view.height };
@@ -188,13 +190,13 @@ async function stitchLocal(canvas, scroller, deadline, preferCanvas) {
       const rect = canvas.getBoundingClientRect();
       return { image: canvas, x: rect.left - view.left + actualX, y: rect.top - view.top + actualY,
         width: rect.width, height: rect.height };
-    }, deadline);
+    }, deadline, signal);
   } finally {
     scrollTo(scroller, scrollLeft, scrollTop);
   }
 }
 
-async function stitchViewport(element, scroller, deadline) {
+async function stitchViewport(element, scroller, deadline, signal) {
   const { scrollTop, scrollLeft } = scroller;
   const rect = element.getBoundingClientRect();
   const view = clientRect(scroller);
@@ -210,19 +212,19 @@ async function stitchViewport(element, scroller, deadline) {
       await sleep(280);
       if (!element.isConnected) return null;
       const position = element.getBoundingClientRect();
-      const image = await screenshot(deadline);
+      const image = await screenshot(deadline, signal);
       if (!image) return null;
       const clip = { left, top, width: viewWidth, height: viewHeight };
       return { image: clipScreenshot(image, clip), x: left - position.left, y: top - position.top,
         width: viewWidth, height: viewHeight };
-    }, deadline);
+    }, deadline, signal);
   } finally {
     scrollTo(scroller, scrollLeft, scrollTop);
   }
 }
 
 /** 飞书长表的外层占整表高度，内部画布随文档滚动移动和重绘。 */
-async function stitchDocumentSheet(frame, wrapper, scroller, deadline) {
+async function stitchDocumentSheet(frame, wrapper, scroller, deadline, signal) {
   // 首次滚动可能触发表格行高重算。尺寸有变化时按新范围重拍。
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const view = frame.querySelector('canvas.spreadsheet-canvas')?.getBoundingClientRect();
@@ -250,7 +252,7 @@ async function stitchDocumentSheet(frame, wrapper, scroller, deadline) {
         width: rect.width,
         height: rect.height,
       };
-    }, deadline);
+    }, deadline, signal);
     if (!resized) return result;
   }
   return null;
@@ -262,12 +264,14 @@ async function encodeCapture({ canvas, width, height }) {
 }
 
 /** 先读画布。需要时对块内滚动区域或整块的可见区域分片截图。 */
-export async function captureCanvasBlock(container, docScroller, { deadline, sheet }) {
+export async function captureCanvasBlock(container, docScroller, { deadline, sheet, signal }) {
+  signal?.throwIfAborted();
   let layers;
   let canvas;
   // 虚拟滚动首次挂载的画布可能仍是占位尺寸。
   for (const wait of [0, 180, 380, 850]) {
     if (wait) await sleep(wait);
+    signal?.throwIfAborted();
     if (Date.now() >= deadline || !container.isConnected) return null;
     layers = layersIn(container);
     canvas = layers.slice(0, 3).find(painted);
@@ -283,7 +287,7 @@ export async function captureCanvasBlock(container, docScroller, { deadline, she
     const wrapper = frame?.closest('.faster-wrapper');
     if (wrapper && container.contains(wrapper) &&
         wrapper.getBoundingClientRect().height > frame.getBoundingClientRect().height + EPSILON) {
-      const result = await stitchDocumentSheet(frame, wrapper, docScroller, deadline);
+      const result = await stitchDocumentSheet(frame, wrapper, docScroller, deadline, signal);
       return result ? await encodeCapture(result) : null;
     }
     if (canvas) {
@@ -295,7 +299,7 @@ export async function captureCanvasBlock(container, docScroller, { deadline, she
         output.draw({ image: canvas, x: 0, y: 0, width, height }, { left: 0, top: 0, right: width, bottom: height });
         return await encodeCapture({ canvas: output.canvas, width, height });
       }
-      const result = await stitchLocal(canvas, scroller, deadline, true);
+      const result = await stitchLocal(canvas, scroller, deadline, true, signal);
       if (result) {
         const resource = await encodeCapture(result);
         if (resource) return resource;
@@ -303,10 +307,11 @@ export async function captureCanvasBlock(container, docScroller, { deadline, she
     }
     if (scroller) scroller.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
     const result = scroller
-      ? await stitchLocal(target, scroller, deadline, false)
-      : await stitchViewport(target, docScroller, deadline);
+      ? await stitchLocal(target, scroller, deadline, false, signal)
+      : await stitchViewport(target, docScroller, deadline, signal);
     return result ? await encodeCapture(result) : null;
   } catch {
+    signal?.throwIfAborted();
     return null;
   } finally {
     scrollTo(docScroller, scrollLeft, scrollTop);

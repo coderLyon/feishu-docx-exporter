@@ -82,22 +82,6 @@ export function describe(value, max = 80) {
   }
 }
 
-/** 去掉 URL 中已知的水印相关参数，并尽量指向原图 */
-export function stripWatermarkParams(url) {
-  try {
-    const parsed = new URL(url, location.href);
-    const keys = [...parsed.searchParams.keys()];
-    for (const key of keys) {
-      if (/watermark|wm_|x-oss-process|image_size|cut_type|quality|format/i.test(key)) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    return parsed.toString();
-  } catch {
-    return url;
-  }
-}
-
 /**
  * 净化要写进 OOXML 的文本。
  *

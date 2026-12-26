@@ -22,8 +22,12 @@ export function findDocScroller() {
   return preferred;
 }
 
-async function fetchImageBytes(img, deadline) {
-  while (img.isConnected && (!img.complete || img.naturalWidth < 4) && Date.now() < deadline) await sleep(120);
+async function fetchImageBytes(img, deadline, signal) {
+  while (img.isConnected && (!img.complete || img.naturalWidth < 4) && Date.now() < deadline) {
+    signal?.throwIfAborted();
+    await sleep(120);
+  }
+  signal?.throwIfAborted();
   if (!img.complete || !img.naturalWidth) return null;
 
   const { naturalWidth: width, naturalHeight: height } = img;
@@ -38,7 +42,11 @@ async function fetchImageBytes(img, deadline) {
   } catch {
     // 跨域图片无法从画布读取时尝试原始图片。
   }
-  const response = await fetch(src, { credentials: 'include', signal: AbortSignal.timeout(2500) });
+  signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(2500);
+  const response = await fetch(src, {
+    credentials: 'include', signal: signal && AbortSignal.any ? AbortSignal.any([signal, timeout]) : timeout,
+  });
   if (!response.ok) return null;
   const blob = await response.blob();
   if (!blob.size || !['image/png', 'image/jpeg'].includes(blob.type)) return null;
@@ -146,8 +154,10 @@ async function scanPass(scroller, state, pass, onProgress, fast) {
   const step = Math.max(20, Math.floor(scroller.clientHeight * (fast ? 0.85 : 0.52)));
   let top = 0;
   for (let i = 0; i < 440 && Date.now() < state.deadline; i += 1) {
+    state.signal?.throwIfAborted();
     scrollTo(scroller, 0, top);
     await settleViewport(fast ? 150 : 360, fast ? 480 : 800);
+    state.signal?.throwIfAborted();
     const actualTop = scroller.scrollTop;
     const targets = visibleTargets(scroller).filter((target) => state.ids[target.kind].size).map((target) =>
       ({ ...target, entry: recordTarget(target, state.observed[target.kind], state.ids[target.kind]) }));
@@ -155,7 +165,8 @@ async function scanPass(scroller, state, pass, onProgress, fast) {
     for (const { entry } of pending) entry.attempt = pass;
     const photos = pending.filter(({ kind }) => kind === 'image');
     const imageDeadline = Math.min(state.deadline, Date.now() + 1600);
-    const images = await runPool(photos, 4, ({ img }) => fetchImageBytes(img, imageDeadline));
+    const images = await runPool(photos, 4, ({ img }) => fetchImageBytes(img, imageDeadline, state.signal));
+    state.signal?.throwIfAborted();
     for (const [index, image] of images.entries()) {
       if (image?.data) photos[index].entry.resource = image;
     }
@@ -163,7 +174,7 @@ async function scanPass(scroller, state, pass, onProgress, fast) {
       if (kind === 'image' || !container.isConnected || Date.now() >= state.deadline) continue;
       entry.liveIdentity = kind === 'sheet' ? findSheetIdentity(container) : null;
       entry.resource = await captureCanvasBlock(container, scroller, {
-        deadline: state.deadline, sheet: kind === 'sheet',
+        deadline: state.deadline, sheet: kind === 'sheet', signal: state.signal,
       });
     }
 
@@ -178,17 +189,22 @@ async function scanPass(scroller, state, pass, onProgress, fast) {
   }
 }
 
-export async function collectResources({ expected, options, onProgress }) {
+export async function collectResources({ expected, options, onProgress, signal }) {
+  signal?.throwIfAborted();
   const byBlock = Object.fromEntries(KINDS.map((kind) => [kind, new Map()]));
   if (KINDS.every((kind) => !expected[kind].length)) return { byBlock };
 
   window.focus();
   const mountedBy = Date.now() + 12_000;
   while (!document.querySelector('[data-block-id], .docx-sheet-block, .image-block-container, canvas') &&
-      Date.now() < mountedBy) await sleep(300);
+      Date.now() < mountedBy) {
+    signal?.throwIfAborted();
+    await sleep(300);
+  }
   const scroller = findDocScroller();
   const { scrollTop, scrollLeft } = scroller;
   const state = {
+    signal,
     ids: Object.fromEntries(KINDS.map((kind) => [kind, new Set(expected[kind])])),
     observed: Object.fromEntries(KINDS.map((kind) => [kind, []])),
     deadline: Date.now() + 4 * 60 * 1000,
@@ -217,6 +233,7 @@ export async function collectResources({ expected, options, onProgress }) {
         return [{ ...entry, blockId: id }];
       });
       const results = await extractSheetsLive(targets, {
+        signal,
         deadline: state.deadline,
         scroller,
         onProgress: (done, total) => onProgress?.({ stage: 'collect', percent: 38 + Math.round(done / total * 6),

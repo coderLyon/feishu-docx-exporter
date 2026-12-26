@@ -23,13 +23,15 @@ function findMountedSheet(target, scroller) {
 }
 
 /** 在显式选择可编辑模式时，用飞书自己的复制行为读取单元格。 */
-export async function extractSheetsLive(targets, { onProgress, deadline, scroller }) {
+export async function extractSheetsLive(targets, { onProgress, deadline, scroller, signal }) {
   const out = [];
   for (const [index, target] of targets.entries()) {
+    signal?.throwIfAborted();
     if (Date.now() >= deadline) break;
     onProgress?.(index, targets.length);
     scrollTo(scroller, 0, Math.max(0, target.y - 100));
     await sleep(650);
+    signal?.throwIfAborted();
     const block = findMountedSheet(target, scroller);
     if (!block) {
       out.push({ error: '表格块未重新挂载' });
@@ -38,6 +40,7 @@ export async function extractSheetsLive(targets, { onProgress, deadline, scrolle
 
     block.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     await sleep(300);
+    signal?.throwIfAborted();
     const box = (block.querySelector('canvas') ?? block).getBoundingClientRect();
     const rect = {
       x: Math.max(0, box.left) + Math.min(box.right - Math.max(0, box.left), 250) / 2,
@@ -50,7 +53,9 @@ export async function extractSheetsLive(targets, { onProgress, deadline, scrolle
 
     try {
       const before = await readClipboard();
-      const response = await chrome.runtime.sendMessage({ type: 'extract-sheet', rect });
+      signal?.throwIfAborted();
+      const response = await copySheet(rect, signal);
+      signal?.throwIfAborted();
       if (!response?.ok) {
         const error = response?.error ?? '表格复制未完成';
         out.push({ error });
@@ -66,11 +71,23 @@ export async function extractSheetsLive(targets, { onProgress, deadline, scrolle
       else if (tsv?.includes('\t')) out.push({ tsv });
       else out.push({ error: '剪贴板未包含表格单元格' });
     } catch (error) {
+      signal?.throwIfAborted();
       out.push({ error: String(error?.message ?? error) });
     }
   }
-  onProgress?.(out.length, targets.length);
+  if (targets.length) onProgress?.(out.length, targets.length);
   return out;
+}
+
+async function copySheet(rect, signal) {
+  const id = crypto.randomUUID();
+  const cancel = () => chrome.runtime.sendMessage({ type: 'cancel-sheet', id }).catch(() => {});
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    return await chrome.runtime.sendMessage({ type: 'extract-sheet', rect, id });
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+  }
 }
 
 async function readClipboard() {

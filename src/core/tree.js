@@ -44,7 +44,6 @@ export function buildBlockTree(doc) {
     const order = node.data?.children;
     if (Array.isArray(order)) {
       node.children = order.map((id) => byId.get(id)).filter(Boolean);
-      continue;
     }
     const parentId = node.data?.parent_id;
     const parent = parentId ? byId.get(parentId) : null;
@@ -57,9 +56,6 @@ export function buildBlockTree(doc) {
   let root = byId.get(documentId);
   if (!root || root.type !== 'page') {
     root = [...byId.values()].find((n) => n.type === 'page') ?? null;
-  }
-  if (root && root.data?.children?.length) {
-    root.children = root.data.children.map((id) => byId.get(id)).filter(Boolean);
   }
 
   return { root, byId };

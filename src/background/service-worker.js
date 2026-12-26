@@ -1,12 +1,11 @@
 /**
- * 后台服务：负责下载落盘与跨域二进制抓取（content script 受 CORS 限制）。
+ * 后台服务：负责工具栏、下载、视口截图和按需读取表格。
  *
  * 注意：MV3 service worker 里没有 URL.createObjectURL，
  * 因此这里只接收 content script 已创建好的 blob: URL。
  */
 
-/** tabId -> port，用于把工具栏图标点击转发给对应页面的 content script */
-const ports = new Map();
+import { saveDocx } from './download.js';
 
 /** 短期提示：图标角标 */
 function flashBadge(tabId, text = '!') {
@@ -18,14 +17,6 @@ function flashBadge(tabId, text = '!') {
     /* 忽略 */
   }
 }
-
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'fde-panel') return;
-  const tabId = port.sender?.tab?.id;
-  if (tabId == null) return;
-  ports.set(tabId, port);
-  port.onDisconnect.addListener(() => ports.delete(tabId));
-});
 
 /** 点击扩展图标 -> 显示/隐藏导出面板 */
 const FEISHU_PAGE = /^https:\/\/(?:[a-z0-9-]+\.)*(?:feishu\.cn|larkoffice\.com)(?:[:/]|$)/i;
@@ -46,13 +37,8 @@ function notify(title, message) {
   }
 }
 
-chrome.action.onClicked.addListener((tab) => {
-  const port = ports.get(tab.id);
-  if (port) {
-    port.postMessage({ type: 'toggle-panel' });
-    return;
-  }
-
+// MV3 后台休眠后内存会被清空。每次点击直接联系当前标签页的顶层脚本。
+chrome.action.onClicked.addListener(async (tab) => {
   const url = tab?.url ?? '';
   if (!FEISHU_PAGE.test(url)) {
     // 非飞书页面：扩展没有注入内容脚本，明确告诉用户该去哪儿用
@@ -60,31 +46,16 @@ chrome.action.onClicked.addListener((tab) => {
     return;
   }
 
-  // 飞书页面但没有内容脚本：可能是安装后未刷新，或当前不是文档页（云盘、表格等）
-  notify('暂时无法打开导出面板', '如果这是飞书文档页，请刷新页面后重试；如果当前是云盘、多维表格或日历等页面，请先打开具体文档。');
+  try {
+    const result = await chrome.tabs.sendMessage(tab.id, { type: 'toggle-panel' }, { frameId: 0 });
+    if (!result?.ok) {
+      flashBadge(tab.id);
+      notify('请打开具体文档', '支持飞书和 Lark 的文档页（/docx/ 或 /wiki/）。');
+    }
+  } catch {
+    notify('暂时无法打开导出面板', '请刷新飞书文档页面后重试。');
+  }
 });
-
-/** 等到下载真正完成后取回绝对路径（conflictAction 可能改写文件名） */
-function waitForDownloadPath(downloadId, timeout = 10000) {
-  return new Promise((resolve) => {
-    const started = Date.now();
-    const tick = () => {
-      chrome.downloads.search({ id: downloadId }, (items) => {
-        const item = items?.[0];
-        if (item?.filename && item.state === 'complete') {
-          resolve(item.filename);
-          return;
-        }
-        if (Date.now() - started > timeout) {
-          resolve(item?.filename ?? '');
-          return;
-        }
-        setTimeout(tick, 250);
-      });
-    };
-    tick();
-  });
-}
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -94,20 +65,34 @@ const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
  * 为什么必须 trusted：飞书表格是 canvas + 自绘选区，合成事件一律不触发
  * （三种组合都实测过，见 tools/probe-sheet-hook.mjs）。
  */
-async function extractSheetWithDebugger(tabId, rect) {
+async function extractSheetWithDebugger(tabId, rect, signal) {
   const cmd = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
   // attach 在「标签页已被 DevTools/CDP 接管」时会卡住不返回，必须加超时快速失败
-  await Promise.race([
-    chrome.debugger.attach({ tabId }, '1.3'),
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('无法附加调试器：该标签页可能开着 DevTools，或已有其他调试连接')), 4000),
-    ),
-  ]);
+  const attachment = chrome.debugger.attach({ tabId }, '1.3');
+  let timer;
   try {
+    await Promise.race([
+      attachment,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('无法附加调试器，请检查 DevTools 或其他调试连接')), 4000);
+      }),
+    ]);
+  } catch (error) {
+    // 超时后 attach 仍可能完成，释放迟到的连接。
+    attachment.then(() => chrome.debugger.detach({ tabId })).catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  let interacted = false;
+  try {
+    signal.throwIfAborted();
     // 1) 双击进入单元格编辑态。
     //    单击只会选中块（出现蓝色边框），不会进入编辑，后续 Ctrl+A 就选不到单元格。
     await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(rect.x), y: Math.round(rect.y) });
     for (const clickCount of [1, 2]) {
+      signal.throwIfAborted();
+      interacted = true;
       await cmd('Input.dispatchMouseEvent', {
         type: 'mousePressed', x: Math.round(rect.x), y: Math.round(rect.y), button: 'left', clickCount,
       });
@@ -123,6 +108,7 @@ async function extractSheetWithDebugger(tabId, rect) {
       { key: 'a', code: 'KeyA', vk: 65 },
       { key: 'c', code: 'KeyC', vk: 67 },
     ]) {
+      signal.throwIfAborted();
       // 必须用 rawKeyDown：'keyDown' 不带 text 时 Chrome 不会把它当快捷键派发给页面
       await cmd('Input.dispatchKeyEvent', {
         type: 'rawKeyDown', modifiers: 2, key: k.key, code: k.code,
@@ -140,12 +126,13 @@ async function extractSheetWithDebugger(tabId, rect) {
     // 这里只负责把「真实按键」发出去 —— 这是飞书唯一认的输入方式
     return { ok: true };
   } finally {
-    // 4) 退出编辑态：不退出的话页面负载上升，后续采集容易超时
-    try {
-      await cmd('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-      await cmd('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    } catch {
-      /* 忽略 */
+    if (interacted) {
+      try {
+        await cmd('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cmd('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      } catch {
+        // 页面已关闭。
+      }
     }
     try {
       await chrome.debugger.detach({ tabId });
@@ -155,6 +142,9 @@ async function extractSheetWithDebugger(tabId, rect) {
   }
 }
 
+// 按标签页跟踪正在进行的复制，避免取消导出后继续向页面发送下一组快捷键。
+const sheetTasks = new Map();
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // 健康检查：内容脚本用它确认后台真的活着（后台挂了时 sendMessage 会静默返回 undefined）
   if (message?.type === 'ping') {
@@ -163,23 +153,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === 'save-docx') {
-    chrome.downloads.download(
-      {
-        url: message.url,
-        filename: message.filename,
-        saveAs: false,
-        conflictAction: 'uniquify',
-      },
-      (downloadId) => {
-        if (chrome.runtime.lastError) {
-          sendResponse({ ok: false, error: chrome.runtime.lastError.message });
-          return;
-        }
-        waitForDownloadPath(downloadId).then((path) =>
-          sendResponse({ ok: true, downloadId, path }),
-        );
-      },
-    );
+    saveDocx(message).then(sendResponse, (error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 
@@ -196,57 +170,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message?.type === 'not-doc-page') {
-    if (sender.tab?.id != null) flashBadge(sender.tab.id);
+  const tabId = sender.tab?.id;
+  if (message?.type === 'cancel-sheet') {
+    const task = sheetTasks.get(tabId);
+    if (task && task.id === message.id) task.controller.abort();
+    sendResponse({ ok: true });
     return undefined;
   }
 
-  if (message?.type === 'fetch-binary') {
-    (async () => {
-      try {
-        const response = await fetch(message.url, {
-          credentials: 'include',
-          headers: message.headers ?? {},
-        });
-        if (!response.ok) {
-          sendResponse({ ok: false, error: `HTTP ${response.status}` });
-          return;
-        }
-        const buffer = await response.arrayBuffer();
-        sendResponse({
-          ok: true,
-          buffer,
-          mimeType: response.headers.get('content-type') ?? '',
-        });
-      } catch (error) {
-        sendResponse({ ok: false, error: String(error.message ?? error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.type === 'has-debugger') {
-    chrome.permissions.contains({ permissions: ['debugger'] }).then((ok) => sendResponse({ ok }));
-    return true;
-  }
-
-  if (message?.type === 'request-debugger') {
-    chrome.permissions
-      .request({ permissions: ['debugger'] })
-      .then((ok) => sendResponse({ ok }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message ?? error) }));
-    return true;
-  }
-
   if (message?.type === 'extract-sheet') {
-    const tabId = sender.tab?.id;
-    if (tabId == null) {
-      sendResponse({ ok: false, error: '没有 tabId' });
+    if (tabId == null || sheetTasks.has(tabId)) {
+      sendResponse({ ok: false, error: '无法在当前标签页开始读取表格' });
       return undefined;
     }
-    extractSheetWithDebugger(tabId, message.rect ?? { x: 0, y: 0 })
-      .then((data) => sendResponse({ ok: Boolean(data?.ok) }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message ?? error) }));
+    const controller = new AbortController();
+    sheetTasks.set(tabId, { id: message.id, controller });
+    extractSheetWithDebugger(tabId, message.rect, controller.signal)
+      .finally(() => sheetTasks.delete(tabId))
+      .then(sendResponse, (error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
 

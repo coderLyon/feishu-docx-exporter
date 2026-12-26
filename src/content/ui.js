@@ -7,7 +7,8 @@ const STAGES = [
   { id: 'fetch', label: '拉取块数据' },
   { id: 'scroll', label: '采集页面资源' },
   { id: 'render', label: '渲染排版' },
-  { id: 'pack', label: '打包 docx' },
+  { id: 'pack', label: '生成 Word 文件' },
+  { id: 'save', label: '保存到本机' },
 ];
 
 const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -42,9 +43,14 @@ export class ExportPanel {
 
   loadPersisted() {
     try {
-      const { embedImages, embedAttachments, ...options } =
-        JSON.parse(localStorage.getItem('fde-options') ?? '{}') ?? {};
-      return options;
+      const saved = JSON.parse(localStorage.getItem('fde-options') ?? '{}') ?? {};
+      const choices = {
+        pageSize: Object.keys(PAGE_SIZES), pageMargin: Object.keys(PAGE_MARGINS),
+        fontScheme: Object.keys(FONT_SCHEMES), embeddedSheet: ['image', 'table', 'excel'],
+      };
+      return Object.fromEntries(Object.entries(saved).filter(([key, value]) =>
+        Object.hasOwn(DEFAULT_OPTIONS, key) &&
+        (choices[key] ? choices[key].includes(value) : typeof value === 'boolean')));
     } catch {
       return {};
     }
@@ -86,7 +92,7 @@ export class ExportPanel {
       next.percent = prev;
     }
     this.state.progress = { ...this.state.progress, ...next };
-    if (this.state.mode === 'busy') this.render();
+    if (this.state.mode === 'busy' && this.visible) this.updateProgress();
   }
 
   destroy() {
@@ -104,6 +110,7 @@ export class ExportPanel {
     }
     this.shadow.innerHTML = `<style>${styles}</style><div class="fde-root">${html}</div>`;
     this.bind();
+    if (visible && mode === 'busy') this.updateProgress();
   }
 
   panelHtml() {
@@ -122,42 +129,35 @@ export class ExportPanel {
       <div class="fde-panel-head">
         <span class="fde-panel-title">导出为 Word</span>
         <span class="fde-panel-ver">v${VERSION}</span>
-        <button class="fde-close" data-act="close">✕</button>
+        <button class="fde-close" aria-label="关闭" data-act="close">✕</button>
       </div>
       <div class="fde-body">
-        <div class="fde-switch">
-          <span>去除水印</span>
-          <button class="fde-toggle ${o.removeWatermark ? 'fde-on' : ''}" data-act="toggle" data-key="removeWatermark"></button>
-        </div>
-        <div class="fde-switch">
-          <span>包含目录</span>
-          <button class="fde-toggle ${o.includeToc ? 'fde-on' : ''}" data-act="toggle" data-key="includeToc"></button>
-        </div>
-        <div class="fde-switch">
-          <span>宽表横向页</span>
-          <button class="fde-toggle ${o.landscapeWide ? 'fde-on' : ''}" data-act="toggle" data-key="landscapeWide"></button>
+        ${[['includeToc', '包含目录'], ['landscapeWide', '宽表横向页']].map(([key, label]) => `
+          <div class="fde-switch">
+            <span>${label}</span>
+            <button role="switch" aria-label="${label}" aria-checked="${o[key]}" class="fde-toggle ${o[key] ? 'fde-on' : ''}" data-act="toggle" data-key="${key}"></button>
+          </div>`).join('')}
+        <div class="fde-group">
+          <label class="fde-label" for="fde-pageSize">纸张</label>
+          <select id="fde-pageSize" class="fde-select" data-act="select" data-key="pageSize">${pageSizeOptions}</select>
         </div>
         <div class="fde-group">
-          <label class="fde-label">纸张</label>
-          <select class="fde-select" data-act="select" data-key="pageSize">${pageSizeOptions}</select>
+          <label class="fde-label" for="fde-pageMargin">页边距</label>
+          <select id="fde-pageMargin" class="fde-select" data-act="select" data-key="pageMargin">${marginOptions}</select>
         </div>
         <div class="fde-group">
-          <label class="fde-label">页边距</label>
-          <select class="fde-select" data-act="select" data-key="pageMargin">${marginOptions}</select>
+          <label class="fde-label" for="fde-fontScheme">字体</label>
+          <select id="fde-fontScheme" class="fde-select" data-act="select" data-key="fontScheme">${fontOptions}</select>
         </div>
         <div class="fde-group">
-          <label class="fde-label">字体</label>
-          <select class="fde-select" data-act="select" data-key="fontScheme">${fontOptions}</select>
-        </div>
-        <div class="fde-group">
-          <label class="fde-label">内嵌表格</label>
-          <select class="fde-select" data-act="select" data-key="embeddedSheet">
+          <label class="fde-label" for="fde-embeddedSheet">内嵌表格</label>
+          <select id="fde-embeddedSheet" class="fde-select" data-act="select" data-key="embeddedSheet">
             <option value="image" ${o.embeddedSheet === 'image' ? 'selected' : ''}>导出为图片（默认）</option>
             <option value="table" ${o.embeddedSheet === 'table' ? 'selected' : ''}>导出为可编辑表格</option>
             <option value="excel" ${o.embeddedSheet === 'excel' ? 'selected' : ''}>导出为 Excel 对象（双击可编辑）</option>
           </select>
         </div>
-        <p class="fde-hint">再次点击工具栏图标可收起面板；仅发送只读请求，不会修改文档。</p>
+        <p class="fde-hint">再次点击工具栏图标可收起面板。导出不会修改飞书文档。</p>
       </div>
       <div class="fde-foot">
         <button class="fde-btn fde-btn-ghost" data-act="close">取消</button>
@@ -167,9 +167,6 @@ export class ExportPanel {
   }
 
   busyHtml() {
-    const { stage } = this.state.progress;
-    const percent = Math.max(0, Math.min(100, Math.round(Number(this.state.progress.percent) || 0)));
-    const currentIndex = STAGES.findIndex((s) => s.id === (stage === 'collect' ? 'scroll' : stage));
     return `<div class="fde-panel">
       <div class="fde-panel-head">
         <span class="fde-panel-title">正在导出</span>
@@ -177,18 +174,41 @@ export class ExportPanel {
       </div>
       <div class="fde-body">
         <div class="fde-stages">
-          ${STAGES.map((item, index) => {
-            const cls =
-              index < currentIndex ? 'fde-done' : index === currentIndex ? 'fde-active' : '';
-            return `<div class="fde-stage ${cls}"><span class="fde-dot">${
-              index < currentIndex ? '✓' : ''
-            }</span>${item.label}</div>`;
-          }).join('')}
+          ${STAGES.map(({ label }) => `<div class="fde-stage"><span class="fde-dot"></span>${label}</div>`).join('')}
         </div>
-        <div class="fde-bar"><i style="width:${Math.max(4, percent)}%"></i></div>
-        <p class="fde-hint" style="margin-top:8px">${percent}% · 请勿关闭页面</p>
+        <div class="fde-bar" role="progressbar" aria-label="导出进度"><i></i></div>
+        <p class="fde-hint" role="status" style="margin:8px 0 0"></p>
+      </div>
+      <div class="fde-foot">
+        <button class="fde-btn fde-btn-ghost" data-act="cancel">取消导出</button>
       </div>
     </div>`;
+  }
+
+  // 进度更新保留原有 DOM，避免动画反复播放、取消按钮丢失焦点。
+  updateProgress() {
+    const { stage, percent, page } = this.state.progress;
+    const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    const bar = this.shadow.querySelector('.fde-bar');
+    const button = this.shadow.querySelector('[data-act="cancel"]');
+    const status = this.shadow.querySelector('[role="status"]');
+    if (stage === 'cancel') {
+      button.disabled = true;
+      status.textContent = '正在取消并恢复滚动位置…';
+      return;
+    }
+    const current = STAGES.findIndex((s) => s.id === (stage === 'collect' ? 'scroll' : stage));
+    this.shadow.querySelectorAll('.fde-stage').forEach((item, index) => {
+      item.classList.toggle('fde-done', index < current);
+      item.classList.toggle('fde-active', index === current);
+      item.firstElementChild.textContent = index < current ? '✓' : '';
+    });
+    bar.setAttribute('aria-valuenow', value);
+    bar.firstElementChild.style.width = `${Math.max(4, value)}%`;
+    button.parentElement.hidden = stage === 'save';
+    const hint = stage === 'save' ? '等待浏览器确认下载' :
+      stage === 'fetch' && page ? `已读取第 ${page} 批数据` : '请保持当前标签页在前台';
+    status.textContent = `${value}% · ${hint}`;
   }
 
   resultHtml() {
@@ -208,7 +228,7 @@ export class ExportPanel {
       <div class="fde-panel-head">
         <span class="fde-panel-title">导出完成</span>
         <span class="fde-panel-ver">v${VERSION}</span>
-        <button class="fde-close" data-act="close">✕</button>
+        <button class="fde-close" aria-label="关闭" data-act="close">✕</button>
       </div>
       <div class="fde-body">
         <div class="fde-result-ok">
@@ -253,11 +273,11 @@ export class ExportPanel {
       <div class="fde-panel-head">
         <span class="fde-panel-title">导出失败</span>
         <span class="fde-panel-ver">v${VERSION}</span>
-        <button class="fde-close" data-act="close">✕</button>
+        <button class="fde-close" aria-label="关闭" data-act="close">✕</button>
       </div>
       <div class="fde-body">
         <div class="fde-error">${escapeHtml(this.state.error)}</div>
-        <p class="fde-hint">请确认当前页面是飞书文档且仍有访问权限，然后重试。</p>
+        <p class="fde-hint">请根据提示处理后重试。</p>
       </div>
       <div class="fde-foot">
         <button class="fde-btn fde-btn-primary" data-act="again">重试</button>
@@ -268,6 +288,10 @@ export class ExportPanel {
   bind() {
     const root = this.shadow.querySelector('.fde-root');
     if (!root) return;
+
+    root.addEventListener('change', ({ target }) => {
+      if (target.matches('select[data-act="select"]')) this.state.options[target.dataset.key] = target.value;
+    });
 
     root.addEventListener('click', (event) => {
       const target = event.target.closest('[data-act]');
@@ -290,7 +314,6 @@ export class ExportPanel {
       }
       if (action === 'cancel') {
         this.handlers.onCancel?.();
-        this.setVisible(false);
         return;
       }
       if (action === 'copy-path') {
@@ -308,15 +331,10 @@ export class ExportPanel {
         return;
       }
       if (action === 'toggle') {
-        const options = { ...this.state.options, [key]: !this.state.options[key] };
-        this.setState({ options });
-        return;
-      }
-      if (action === 'select') {
-        target.addEventListener('change', () => {
-          const options = { ...this.state.options, [key]: target.value };
-          this.setState({ options });
-        });
+        const enabled = !this.state.options[key];
+        this.state.options[key] = enabled;
+        target.setAttribute('aria-checked', enabled);
+        target.classList.toggle('fde-on', enabled);
       }
     });
   }

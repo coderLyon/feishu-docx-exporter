@@ -45,7 +45,7 @@ async function pruneUnusedQuickStyles(blob) {
   return zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'DEFLATE' });
 }
 
-export async function buildDocx({ title, children, options }) {
+export async function buildDocx({ title, children, options, sheetSizes }) {
   const size = PAGE_SIZES[options.pageSize] ?? PAGE_SIZES.A4;
   const margin = PAGE_MARGINS[options.pageMargin] ?? PAGE_MARGINS.normal;
 
@@ -115,7 +115,7 @@ export async function buildDocx({ title, children, options }) {
     creator: '飞书文档导出 Word',
     title: title || '未命名文档',
     description: 'Exported from Feishu Docs',
-    styles: buildStyles(options),
+    styles: buildStyles(options, sheetSizes),
     numbering: buildNumbering(),
     features: { updateFields: options.includeToc },
     sections,

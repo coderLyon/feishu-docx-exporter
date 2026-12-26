@@ -12,7 +12,7 @@
 
 ## 二、样式清单
 
-段落样式（`src/core/docx/styles.js`，id 常量在 `src/shared/constants.js` 的 `STYLE`）：
+段落样式（`src/core/docx/styles.js`，id 常量见同文件的 `STYLE`）：
 
 | 样式 id | Word 中显示为 | 用途 | 字号(半磅/pt) | 颜色 | 行距 |
 | --- | --- | --- | --- | --- | --- |
@@ -32,10 +32,11 @@
 | `Caption`（内建） | 题注 | **图片**题注（居中） | 18 / 9pt，斜体灰 | 646A73 | 单倍 |
 | `FdeTableText` | 表格文字 | 表格单元格文字 | 21 / 10.5pt | 1F2329 | 单倍 |
 | `FdeSheetCell` | 内嵌表格 | 内嵌电子表格单元格 | 继承表格文字 | 1F2329 | 单倍 |
+| `FdeSheetCellSizeN` | 内嵌表格 N/2 磅 | 按原表字号分组的单元格，继承内嵌表格样式 | N 半磅 | 保留原表字色 | 单倍 |
 | `FdeCallout` | 标注块 | 标注块（高亮块）内正文 | 继承正文 | 1F2329 | 单倍 |
 | `FdeAttachment` | 附件 | 附件名称 / 链接 | 继承正文 | 1F2329 | 单倍 |
 
-字符样式：`FdeInlineCode`（行内代码，Consolas + 浅灰底）。
+行内代码用 `FdeInlineCode`（Consolas + 浅灰底），内嵌表格的符号用 `FdeSheetEmoji`（Segoe UI Emoji）。
 
 **样式库顺序**由 `w:uiPriority` 控制（数值小的在前）：正文 1 → 标题 1–9 为 2–10 →
 文档标题 11 → 引用 20 → 表格文字 21 → 有序列表 23 → 无序列表 24 → 代码 26 → 代码标题 27 →

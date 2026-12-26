@@ -169,6 +169,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
   onProgress?.({ stage: 'pack', percent: 80, detail: '正在打包 docx' });
   const blob = await buildDocx({
     title: node.title,
+    sheetSizes: ctx.sheetSizes,
     children,
     options,
   });

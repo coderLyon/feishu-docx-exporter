@@ -46,8 +46,9 @@ export const STYLE = {
   title: 'Title',
   inlineCode: 'FdeInlineCode',
   heading: (level) => `FdeHeading${Math.min(9, Math.max(1, level))}`,
-  // 内嵌表格单元格：字号/颜色跟随飞书单元格，允许 run 级直接格式
   sheetCell: 'FdeSheetCell',
+  sheetCellSize: (size) => `FdeSheetCellSize${size}`,
+  sheetEmoji: 'FdeSheetEmoji',
 };
 
 export const INK = '000000';
@@ -71,7 +72,7 @@ const flushLeft = { alignment: 'left', indent: { left: 0, firstLine: 0 } };
  * 生成 Document 的 styles 配置。
  * 中文必须显式指定 eastAsia，否则 Word 会回退成宋体。
  */
-export function buildStyles(options) {
+export function buildStyles(options, sheetSizes = []) {
   const font = FONT_SCHEMES[options.fontScheme] ?? FONT_SCHEMES.yahei;
   const bodyFont = runFont(font);
 
@@ -190,6 +191,15 @@ export function buildStyles(options) {
         basedOn: STYLE.tableText,
         paragraph: { spacing: spacing(0, 0) },
       },
+      // 每种原表字号共用一个样式，用户可在 Word 里按字号批量调整。
+      ...Array.from(sheetSizes, (size) => ({
+        id: STYLE.sheetCellSize(size),
+        name: `内嵌表格 ${size / 2} 磅`,
+        basedOn: STYLE.sheetCell,
+        uiPriority: 22,
+        quickFormat: true,
+        run: { size },
+      })),
       {
         id: STYLE.image,
         uiPriority: 25,
@@ -254,6 +264,11 @@ export function buildStyles(options) {
     ],
 
     characterStyles: [
+      {
+        id: STYLE.sheetEmoji,
+        name: '内嵌表格符号',
+        run: { font: 'Segoe UI Emoji' },
+      },
       {
         id: STYLE.inlineCode,
         uiPriority: 40,

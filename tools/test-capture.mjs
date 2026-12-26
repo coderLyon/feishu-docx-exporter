@@ -12,6 +12,10 @@ const bundle = await build({
   stdin: { resolveDir: process.cwd(), contents: `
     export { captureCanvasBlock } from './src/content/canvas-capture.js';
     export { collectResources } from './src/content/capture.js';
+    export { buildDocx } from './src/core/docx/build.js';
+    export { createRenderContext, renderNode } from './src/core/render/index.js';
+    export { default as JSZip } from 'jszip';
+    export { findSheetPoint } from './src/content/sheet-live.js';
   ` },
   bundle: true, format: 'iife', globalName: 'capture', write: false,
 });
@@ -59,6 +63,66 @@ try {
     </main>
   `);
   await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  const sheetXml = await page.evaluate(async () => {
+    const html = `<table><tr><td style="font-size:9pt">甲✅</td><td style="font-size:12.5pt">乙</td>
+      <td style="font-size:9pt">丙</td></tr></table>`;
+    const options = { embeddedSheet: 'table' };
+    const ctx = capture.createRenderContext({
+      options, pageContentWidth: 9000, resources: { sheets: [{ table: { html } }] },
+      report: { degraded: [], errors: [] },
+    });
+    const children = capture.renderNode({ type: 'sheet', id: 'example', data: {} }, ctx);
+    const doc = await capture.buildDocx({ children, options, sheetSizes: ctx.sheetSizes });
+    const zip = await capture.JSZip.loadAsync(await doc.arrayBuffer());
+    return {
+      xml: await zip.file('word/document.xml').async('string'),
+      styles: await zip.file('word/styles.xml').async('string'),
+    };
+  });
+  assert.doesNotMatch(sheetXml.xml, /<w:(sz|rFonts)\b/);
+  assert.match(sheetXml.xml, /<w:rStyle w:val="FdeSheetEmoji"/);
+  assert.match(sheetXml.styles, /w:styleId="FdeSheetEmoji"[^]*?Segoe UI Emoji/);
+  for (const [size, count] of [[18, 2], [25, 1]]) {
+    const id = `FdeSheetCellSize${size}`;
+    assert.equal(sheetXml.xml.split(`w:val="${id}"`).length - 1, count);
+    const styles = sheetXml.styles.split('</w:style>').filter((style) => style.includes(`w:styleId="${id}"`));
+    assert.equal(styles.length, 1);
+    assert.ok(styles[0].includes('<w:basedOn w:val="FdeSheetCell"'));
+    assert.ok(styles[0].includes(`<w:sz w:val="${size}"`));
+  }
+  console.log('可编辑表格按字号复用段落样式，符号使用字符样式');
+
+  const points = await page.evaluate(() => {
+    // 复现第一块画布为零尺寸、表格延伸到滚动容器外的页面结构。
+    const view = document.createElement('div');
+    view.style.cssText = 'position:fixed;left:50px;top:100px;width:400px;height:300px;overflow:hidden;z-index:10';
+    view.innerHTML = `
+      <div class="docx-sheet-block">
+        <canvas style="display:none"></canvas>
+        <canvas class="spreadsheet-canvas" width="600" height="600"></canvas>
+      </div>
+      <div style="position:absolute;inset:0 auto auto 0;width:0;height:0"></div>`;
+    document.body.append(view);
+    const sheet = view.firstElementChild;
+    const cover = view.lastElementChild;
+    view.scrollTop = 100;
+    const point = () => capture.findSheetPoint(sheet, view);
+    const visible = point();
+    cover.style.cssText = 'position:absolute;inset:0 0 auto 0;height:190px';
+    const partial = point();
+    cover.style.height = '600px';
+    const covered = point();
+    cover.remove();
+    sheet.lastElementChild.remove();
+    const hidden = point();
+    view.remove();
+    return { visible, partial, covered, hidden };
+  });
+  assert.deepEqual(points, {
+    visible: { x: 175, y: 165 }, partial: { x: 250, y: 250 }, covered: null, hidden: null,
+  });
+  console.log('表格取点跳过隐藏画布、避开局部遮挡，完全遮挡时停止');
+
   const result = await page.evaluate(async () => {
     globalThis.chrome = { runtime: { sendMessage: () => captureTestViewport() } };
     const scroller = document.querySelector('#doc');

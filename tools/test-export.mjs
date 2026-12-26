@@ -101,7 +101,7 @@ test('下载被取消、中断或超时均不报成功', async () => {
   await assert.rejects(saveDocx({}, mockDownload({ state: 'in_progress', filename: 'partial' }), 0), /未确认/);
 });
 
-test('取消表格读取后不再发送复制快捷键，并释放调试器', async (t) => {
+async function simulateSheetCopy(t, cancel) {
   let receive;
   let detached = false;
   const actions = [];
@@ -114,15 +114,29 @@ test('取消表格读取后不再发送复制快捷键，并释放调试器', as
       detach: async () => { detached = true; },
       sendCommand: async (_, method, params) => {
         actions.push(params.key ?? params.type);
-        if (params.type === 'mouseReleased') receive({ type: 'cancel-sheet', id: 'test' }, sender, () => {});
+        if (params.type === 'mousePressed' || params.type === 'mouseReleased') {
+          assert.equal(params.clickCount, 1);
+        }
+        if (cancel && params.type === 'mouseReleased') receive({ type: 'cancel-sheet', id: 'test' }, sender, () => {});
       },
     },
   };
   t.after(() => { delete globalThis.chrome; });
-  await import('../src/background/service-worker.js');
+  await import(`../src/background/service-worker.js?cancel=${cancel}`);
   const result = await new Promise((resolve) =>
     receive({ type: 'extract-sheet', id: 'test', rect: { x: 12, y: 23 } }, sender, resolve));
-  assert.equal(result.ok, false);
   assert.equal(detached, true);
+  return { result, actions };
+}
+
+test('单击网格后全选并复制整表，退出后释放调试器', async (t) => {
+  const { result, actions } = await simulateSheetCopy(t, false);
+  assert.equal(result.ok, true);
+  assert.deepEqual(actions, ['mouseMoved', 'mousePressed', 'mouseReleased', 'a', 'a', 'c', 'c', 'Escape', 'Escape']);
+});
+
+test('取消表格读取后不再发送复制快捷键，并释放调试器', async (t) => {
+  const { result, actions } = await simulateSheetCopy(t, true);
+  assert.equal(result.ok, false);
   assert.deepEqual(actions, ['mouseMoved', 'mousePressed', 'mouseReleased', 'Escape', 'Escape']);
 });

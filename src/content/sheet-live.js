@@ -22,6 +22,29 @@ function findMountedSheet(target, scroller) {
   return near.length === 1 ? near[0] : byIdentity.find((block) => near.includes(block)) ?? null;
 }
 
+// 飞书会在实际表格前插入隐藏的辅助画布。只在当前可见且能命中表格的区域取点。
+export function findSheetPoint(block, scroller) {
+  const view = scroller === document.scrollingElement
+    ? { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+    : scroller.getBoundingClientRect();
+  const canvases = [...block.querySelectorAll('canvas')];
+  const grids = canvases.filter((canvas) => canvas.matches('.spreadsheet-canvas'));
+  for (const canvas of grids.length ? grids : canvases) {
+    const box = canvas.getBoundingClientRect();
+    const left = Math.max(0, box.left, view.left);
+    const top = Math.max(0, box.top, view.top);
+    const width = Math.min(innerWidth, box.right, view.right) - left;
+    const height = Math.min(innerHeight, box.bottom, view.bottom) - top;
+    if (width < 40 || height < 30) continue;
+    for (const [dx, dy] of [[Math.min(125, width / 2), Math.min(65, height / 2)], [width / 2, height / 2]]) {
+      const x = Math.round(left + dx);
+      const y = Math.round(top + dy);
+      if (document.elementFromPoint(x, y) === canvas) return { x, y };
+    }
+  }
+  return null;
+}
+
 /** 在显式选择可编辑模式时，用飞书自己的复制行为读取单元格。 */
 export async function extractSheetsLive(targets, { onProgress, deadline, scroller, signal }) {
   const out = [];
@@ -41,12 +64,8 @@ export async function extractSheetsLive(targets, { onProgress, deadline, scrolle
     block.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
     await sleep(300);
     signal?.throwIfAborted();
-    const box = (block.querySelector('canvas') ?? block).getBoundingClientRect();
-    const rect = {
-      x: Math.max(0, box.left) + Math.min(box.right - Math.max(0, box.left), 250) / 2,
-      y: Math.max(0, box.top) + Math.min(box.bottom - Math.max(0, box.top), 130) / 2,
-    };
-    if (!block.contains(document.elementFromPoint(rect.x, rect.y))) {
+    const rect = findSheetPoint(block, scroller);
+    if (!rect) {
       out.push({ error: '表格单元格被遮挡' });
       continue;
     }

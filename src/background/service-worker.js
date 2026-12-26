@@ -87,23 +87,18 @@ async function extractSheetWithDebugger(tabId, rect, signal) {
   let interacted = false;
   try {
     signal.throwIfAborted();
-    // 1) 双击进入单元格编辑态。
-    //    单击只会选中块（出现蓝色边框），不会进入编辑，后续 Ctrl+A 就选不到单元格。
-    await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(rect.x), y: Math.round(rect.y) });
-    for (const clickCount of [1, 2]) {
-      signal.throwIfAborted();
-      interacted = true;
-      await cmd('Input.dispatchMouseEvent', {
-        type: 'mousePressed', x: Math.round(rect.x), y: Math.round(rect.y), button: 'left', clickCount,
-      });
-      await cmd('Input.dispatchMouseEvent', {
-        type: 'mouseReleased', x: Math.round(rect.x), y: Math.round(rect.y), button: 'left', clickCount,
-      });
-      await sleepMs(60);
-    }
-    await sleepMs(500);
+    // 单击选中网格中的单元格。双击会进入文字编辑，Ctrl+A 只能选中格内文字。
+    const point = { x: Math.round(rect.x), y: Math.round(rect.y) };
+    await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    signal.throwIfAborted();
+    interacted = true;
+    await cmd('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+    await sleepMs(60);
+    await cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+    await sleepMs(800);
+    signal.throwIfAborted();
 
-    // 2) Ctrl+A / Ctrl+C
+    // Ctrl+A / Ctrl+C
     for (const k of [
       { key: 'a', code: 'KeyA', vk: 65 },
       { key: 'c', code: 'KeyC', vk: 67 },

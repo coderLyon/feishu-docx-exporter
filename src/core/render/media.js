@@ -146,8 +146,7 @@ function cssColorToHex(value) {
  */
 const EMOJI_RE = /[\u2190-\u21FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u{1F000}-\u{1FAFF}]/u;
 function splitEmojiRuns(text, cell) {
-  const size = Math.round(cell.fontSizePt * 2);
-  const base = { bold: cell.bold, size, ...(cell.color ? { color: cell.color } : {}) };
+  const base = { bold: cell.bold, ...(cell.color ? { color: cell.color } : {}) };
   if (!EMOJI_RE.test(text)) return [new TextRun({ text, ...base })];
 
   const runs = [];
@@ -158,7 +157,7 @@ function splitEmojiRuns(text, cell) {
         runs.push(new TextRun({ text: buf, ...base }));
         buf = '';
       }
-      runs.push(new TextRun({ text: ch, ...base, font: 'Segoe UI Emoji' }));
+      runs.push(new TextRun({ text: ch, ...base, style: STYLE.sheetEmoji }));
     } else {
       buf += ch;
     }
@@ -247,6 +246,8 @@ function buildSheetFromHtml(html, ctx) {
         cells.push(new TableCell({ children: [new Paragraph({ style: STYLE.sheetCell, children: [] })] }));
         continue;
       }
+      const size = Math.max(2, Math.min(1638, Math.round(cell.fontSizePt * 2)));
+      ctx.sheetSizes.add(size);
       const align =
         cell.alignRaw === 'center' ? AlignmentType.CENTER : cell.alignRaw === 'right' ? AlignmentType.RIGHT : undefined;
       cells.push(
@@ -259,7 +260,7 @@ function buildSheetFromHtml(html, ctx) {
           children: [
             new Paragraph({
               alignment: align,
-              style: STYLE.sheetCell,
+              style: STYLE.sheetCellSize(size),
               children: splitEmojiRuns(cell.text, cell),
             }),
           ],

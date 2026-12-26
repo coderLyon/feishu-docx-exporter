@@ -57,6 +57,7 @@ export function createRenderContext({
     bodyFont,
     // 文档语言：决定占位/降级文案用中文还是英文（按正文中文占比自动判断）
     lang: detectLang(textSample),
+    sheetSizes: new Set(),
     listInstance: 0,
     counters: { image: 0, sheet: 0, whiteboard: 0 },
     // >0 表示正在渲染表格单元格，用于切换表格专用段落样式

@@ -126,6 +126,25 @@ function widthFromPx(px) {
   return Math.min(80, Math.max(3, Number.isFinite(w) ? w : 8.43));
 }
 
+function sheetColumnWidth(grid, col) {
+  return Number(widthFromPx(grid.colsPx[col] || 80).toFixed(2));
+}
+
+function sheetRowHeight(grid, row) {
+  return grid.rowsPx?.[row] > 0 ? Math.min(409, grid.rowsPx[row] * 0.75) : 16;
+}
+
+// OLE 的原始可视范围用工作表本身的尺寸。部分阅读器会按它重新绘制工作簿，
+// 若直接使用缩小后的 Word 预览宽高，右侧列和末行会被裁掉。
+export function sheetObjectSize(grid) {
+  // 中文字体的数字宽度按 8px 估算，另留出网格线和行高取整的余量。
+  let widthPt = 1;
+  let heightPt = 2;
+  for (let c = 0; c < grid.colCount; c++) widthPt += sheetColumnWidth(grid, c) * 8 * 0.75;
+  for (let r = 0; r < grid.rowCount; r++) heightPt += sheetRowHeight(grid, r);
+  return { widthPt, heightPt };
+}
+
 /**
  * @param {ReturnType<import('../sheet/grid.js').parseSheetHtml>} grid
  * @param {{sheetName?: string, fontName?: string, freezeHeader?: boolean}} [opts]
@@ -207,7 +226,7 @@ export async function buildXlsx(grid, opts = {}) {
   for (let r = 0; r < grid.rowCount; r += 1) {
     const list = (byRow.get(r) ?? []).sort((a, b) => a.c - b.c);
     const rowHeight = grid.rowsPx?.[r];
-    const rowAttrs = rowHeight > 0 ? ` ht="${Math.min(409, rowHeight * 0.75).toFixed(2)}" customHeight="1"` : '';
+    const rowAttrs = rowHeight > 0 ? ` ht="${sheetRowHeight(grid, r).toFixed(2)}" customHeight="1"` : '';
     if (!list.length) {
       rowXml.push(`<row r="${r + 1}"${rowAttrs}/>`);
       continue;
@@ -218,13 +237,18 @@ export async function buildXlsx(grid, opts = {}) {
       const s = xfId(cell, inferred.numFmt);
       if (inferred.kind === 'blank') return `<c r="${addr}" s="${s}"/>`;
       if (inferred.kind === 'number') return `<c r="${addr}" s="${s}"><v>${inferred.value}</v></c>`;
-      return `<c r="${addr}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${esc(inferred.value)}</t></is></c>`;
+      const text = cell.richText ? cell.richText.map((part) =>
+        `<r><rPr><rFont val="${esc(fontName)}"/>${part.bold ? '<b/>' : ''}` +
+        `<color rgb="FF${part.color || '112233'}"/><sz val="${cell.sizePt || 10}"/></rPr>` +
+        `<t xml:space="preserve">${esc(part.text)}</t></r>`).join('')
+        : `<t xml:space="preserve">${esc(inferred.value)}</t>`;
+      return `<c r="${addr}" s="${s}" t="inlineStr"><is>${text}</is></c>`;
     });
     rowXml.push(`<row r="${r + 1}"${rowAttrs}>${cellsXml.join('')}</row>`);
   }
 
   const colsXml = Array.from({ length: grid.colCount }, (_, i) =>
-    `<col min="${i + 1}" max="${i + 1}" width="${widthFromPx(grid.colsPx[i] || 80).toFixed(2)}" customWidth="1"/>`,
+    `<col min="${i + 1}" max="${i + 1}" width="${sheetColumnWidth(grid, i).toFixed(2)}" customWidth="1"/>`,
   ).join('');
 
   const mergesXml = grid.merges.length

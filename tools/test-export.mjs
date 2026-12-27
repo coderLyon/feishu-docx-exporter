@@ -140,3 +140,74 @@ test('取消表格读取后不再发送复制快捷键，并释放调试器', as
   assert.equal(result.ok, false);
   assert.deepEqual(actions, ['mouseMoved', 'mousePressed', 'mouseReleased', 'Escape', 'Escape']);
 });
+
+test('列宽为四字表头留足空间，短列让给说明列，总宽保持在版心内', async () => {
+  const { computeColumnWidths } = await import('../src/core/render/table.js');
+  const cols = [['编号', '1', '2'], ['是否有效', '是', '否'], ['内容说明', '详细说明'.repeat(20)]];
+  const widths = computeColumnWidths(cols, 9000, [60, 50, 710]);
+  assert.ok(widths[1] > widths[0] && widths[1] >= 4 * 210 + 160);
+  assert.ok(widths[2] > 6000);
+  for (const sample of [widths, computeColumnWidths(Array(11).fill(['LONG_IDENTIFIER']), 8301)]) {
+    assert.ok(sample.every((n) => Number.isInteger(n) && n > 0));
+    assert.equal(sample.reduce((a, b) => a + b), sample === widths ? 9000 : 8301);
+  }
+});
+
+test('合并分节表在各节重复自己的列名，保留底色、垂直对齐和合并宽度', async () => {
+  const { default: JSZip } = await import('jszip');
+  const { createRenderContext, renderNode } = await import('../src/core/render/index.js');
+  const { buildDocx } = await import('../src/core/docx/build.js');
+  const byId = new Map();
+  const data = { columns_id: ['a', 'b'], rows_id: ['0', '1', '2', '3', '4', '5'], cell_set: {} };
+  for (const row of data.rows_id) {
+    for (const col of data.columns_id) {
+      const key = row + col;
+      const title = Number(row) % 3 === 0;
+      const heading = Number(row) % 3 === 1;
+      data.cell_set[key] = { block_id: key, merge_info: { col_span: title && col === 'a' ? 2 : 1 } };
+      const text = {
+        initialAttributedTexts: { text: { 0: key }, attribs: { 0: heading ? '*1+2' : '+2' } },
+        apool: { numToAttrib: { 1: ['bold', 'true'] } },
+      };
+      byId.set(key, {
+        type: 'table_cell', data: { vertical_align: 'middle', background_color: 'rgba(200,210,220,1)' },
+        children: [{ type: 'text', data: { text }, children: [] }],
+      });
+    }
+  }
+  const options = {};
+  const ctx = createRenderContext({ options, byId, pageContentWidth: 9000, report: { errors: [], degraded: [] } });
+  const children = renderNode({ type: 'table', data }, ctx);
+  const blob = await buildDocx({ children, options });
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+  const xml = await zip.file('word/document.xml').async('string');
+  const tables = [...xml.matchAll(/<w:tbl>.*?<\/w:tbl>/gs)];
+  assert.equal(tables.length, 2);
+  for (const [i, [table]] of tables.entries()) {
+    assert.equal(table.match(/<w:tblHeader\b/g).length, 2);
+    assert.match(table, /<w:tcW[^>]+w:w="9000"/);
+    assert.match(table, /w:fill="C8D2DC"/);
+    assert.match(table, /w:vAlign w:val="center"/);
+    assert.ok(table.includes('>' + (i * 3) + 'a</w:t>'));
+  }
+});
+
+test('Excel 工作表的原始范围独立于在页面上缩放后的预览尺寸', async () => {
+  const { sheetObjectSize } = await import('../src/core/ole/xlsx.js');
+  const { injectXlsxObjects, sheetPreviewName } = await import('../src/core/ole/inject.js');
+  const { default: JSZip } = await import('jszip');
+  const originalSize = sheetObjectSize({ colCount: 2, rowCount: 3, colsPx: [180, 180], rowsPx: [80, 80, 80] });
+  assert.ok(originalSize.widthPt >= 270 && originalSize.heightPt >= 180);
+  const zip = new JSZip();
+  zip.file('word/document.xml', `<w:p><w:r><wp:docPr name="${sheetPreviewName(1)}"/><a:blip r:embed="rId9"/></w:r></w:p>`);
+  zip.file('word/_rels/document.xml.rels', '<Relationships></Relationships>');
+  zip.file('[Content_Types].xml', '<Types></Types>');
+  const { blob, count } = await injectXlsxObjects(await zip.generateAsync({ type: 'blob' }), [{
+    index: 1, name: 'Sheet', bytes: new Uint8Array([0]), widthPt: 150, heightPt: 90, originalSize,
+  }]);
+  assert.equal(count, 1);
+  const doc = await JSZip.loadAsync(await blob.arrayBuffer());
+  const xml = await doc.file('word/document.xml').async('string');
+  assert.ok(xml.includes(`w:dxaOrig="${Math.round(originalSize.widthPt * 20)}" w:dyaOrig="${Math.round(originalSize.heightPt * 20)}"`));
+  assert.match(xml, /style="width:150.0pt;height:90.0pt"/);
+});

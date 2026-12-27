@@ -12,6 +12,8 @@ const bundle = await build({
   stdin: { resolveDir: process.cwd(), contents: `
     export { captureCanvasBlock } from './src/content/canvas-capture.js';
     export { collectResources } from './src/content/capture.js';
+    export { buildXlsx } from './src/core/ole/xlsx.js';
+    export { parseSheetHtml } from './src/core/sheet/grid.js';
     export { buildDocx } from './src/core/docx/build.js';
     export { createRenderContext, renderNode } from './src/core/render/index.js';
     export { default as JSZip } from 'jszip';
@@ -91,6 +93,36 @@ try {
     assert.ok(styles[0].includes(`<w:sz w:val="${size}"`));
   }
   console.log('可编辑表格按字号复用段落样式，符号使用字符样式');
+
+  const { pagedSheet, excelSheet } = await page.evaluate(async () => {
+    const data = JSON.stringify([{ text: '仅', style: { foreColor: '#D51326' } }, { text: '标记' }]);
+    const html = `<table><tr><td colspan="2">标题</td></tr>
+      <tr><th>项目</th><th>说明</th></tr><tr><td rowspan="2">合并</td><td>甲<br>乙</td></tr>
+      <tr><td>末行</td></tr>
+      <tr><td data-sheet-value='${data}'>仅标记</td><td data-sheet-value='${data}'>保留原文</td></tr></table>`;
+    const options = { embeddedSheet: 'table' };
+    const ctx = capture.createRenderContext({
+      options, pageContentWidth: 9000, resources: { sheets: [{ table: { html } }] },
+      report: { degraded: [], errors: [] },
+    });
+    const children = capture.renderNode({ type: 'sheet', id: 'page-break', data: {} }, ctx);
+    const doc = await capture.buildDocx({ children, options, sheetSizes: ctx.sheetSizes });
+    const zip = await capture.JSZip.loadAsync(await doc.arrayBuffer());
+    const book = await capture.JSZip.loadAsync(await capture.buildXlsx(capture.parseSheetHtml(html)));
+    return {
+      pagedSheet: await zip.file('word/document.xml').async('string'),
+      excelSheet: await book.file('xl/worksheets/sheet1.xml').async('string'),
+    };
+  });
+  for (const xml of [pagedSheet, excelSheet]) {
+    assert.equal(xml.match(/D51326/g)?.length, 1);
+    assert.match(xml, />仅<[^]*?>标记</);
+    assert.match(xml, />保留原文</);
+  }
+  assert.equal(pagedSheet.match(/<w:tblHeader\b/g)?.length, 2);
+  assert.equal(pagedSheet.match(/<w:vMerge\b/g)?.length, 2);
+  assert.match(pagedSheet, />甲<[^]*?<\/w:p><w:p>[^]*?>乙</);
+  assert.match(pagedSheet, />末行</);
 
   const points = await page.evaluate(() => {
     // 复现第一块画布为零尺寸、表格延伸到滚动容器外的页面结构。
@@ -201,6 +233,16 @@ try {
       return Array.from(paint.getImageData(0, 0, 1, 1).data);
     };
 
+    // 先出现文字层，后续两轮绘制才有完整图形，不能在首次非空时立刻取走。
+    ctx.clearRect(0, 0, 520, 860);
+    setTimeout(() => {
+      ctx.fillStyle = '#aaa';
+      ctx.fillRect(0, 0, 520, 860);
+    }, 400);
+    setTimeout(() => {
+      ctx.fillStyle = '#0f0';
+      ctx.fillRect(0, 0, 520, 860);
+    }, 760);
     const collected = await capture.collectResources({
       expected: { image: [], sheet: [], whiteboard: ['board-id'] }, options,
     });

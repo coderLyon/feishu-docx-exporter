@@ -5,7 +5,7 @@ import { buildBlockTree } from './tree.js';
 import { createRenderContext, renderNode } from './render/index.js';
 import { buildDocx } from './docx/build.js';
 import { injectOleObjects, injectXlsxObjects } from './ole/inject.js';
-import { buildXlsx } from './ole/xlsx.js';
+import { buildXlsx, sheetObjectSize } from './ole/xlsx.js';
 import { parseSheetHtml } from './sheet/grid.js';
 import { FONT_SCHEMES, PAGE_MARGINS, PAGE_SIZES, TYPO } from '../shared/constants.js';
 import { runPool, sanitizeXmlText } from '../shared/util.js';
@@ -194,7 +194,7 @@ export async function exportToDocx({ url, options, resources, collect, onProgres
           fontName: font.eastAsia || '微软雅黑',
           freezeHeader: false,
         });
-        sheets.push({ index: task.index, bytes, name: task.name,
+        sheets.push({ index: task.index, bytes, name: task.name, originalSize: sheetObjectSize(grid),
           widthPt: task.widthPt, heightPt: task.heightPt });
       } catch (err) {
         report.degraded.push(`· Excel 对象生成失败：${err?.message ?? err}`);

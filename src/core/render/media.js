@@ -18,6 +18,8 @@ import { PX_TO_EMU, PX_TO_TWIP } from '../../shared/constants.js';
 import { sheetPreviewName } from '../ole/inject.js';
 import { t } from '../../shared/messages.js';
 import { sanitizeXmlText } from '../../shared/util.js';
+import { parseSheetHtml } from '../sheet/grid.js';
+import { computeColumnWidths } from './table.js';
 import { STYLE } from '../docx/styles.js';
 import { pageContentPx, useLandscapeImage } from '../../shared/page-layout.js';
 
@@ -28,7 +30,9 @@ function imageSize(resource, ctx, landscape) {
     ctx.cellWidthPx ? Math.max(8, ctx.cellWidthPx - 12) : Infinity);
   const width = resource.width || maxWidth;
   const height = resource.height || width * 0.6;
-  const scale = Math.min(1, maxWidth / width, page.height / height);
+  // 长图上方的标题或列表引导语需与图片同页。额外预留两行及段间距。
+  const maxHeight = page.height - (ctx.mediaLead ? 56 : 0);
+  const scale = Math.min(1, maxWidth / width, maxHeight / height);
   return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
 }
 
@@ -45,6 +49,7 @@ function imageParagraph(resource, ctx, caption, { landscape = false, name } = {}
   });
   const paragraph = new Paragraph({
     children: [run], alignment: AlignmentType.CENTER, style: STYLE.image, keepLines: true,
+    keepNext: caption ? true : undefined,
   });
   if (landscape) paragraph.__fdeLandscape = true;
   const result = [paragraph];
@@ -116,29 +121,6 @@ export function renderFile(node, ctx) {
   ];
 }
 
-/** 内嵌电子表格：整表截图嵌入，彻底避免官方导出「显示不全」 */
-/** rgb(216, 234, 211) / #d8ead3 → 'D8EAD3' */
-function cssColorToHex(value) {
-  if (!value) return null;
-  const rgb = value.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-  if (rgb) {
-    const [r, g, b] = [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
-    return [r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('').toUpperCase();
-  }
-  const hex = value.trim().replace(/^#/, '');
-  return /^[0-9a-f]{6}$/i.test(hex) ? hex.toUpperCase() : null;
-}
-
-/**
- * 用飞书「复制」得到的 **HTML flavor** 还原表格完整样式。
- *
- * 飞书给出的单元格形如：
- *   <td rowspan="4" style="border: 0.5pt solid rgb(222,224,227); font-size: 10pt;
- *        background-color: rgb(216,234,211); color: rgb(17,34,51)">模块</td>
- *
- * 因此底色、字色、字号、加粗、对齐、行列合并、列宽都能 1:1 搬过来，
- * 而不是只搬文字（那正是「样式相去甚远」的原因）。
- */
 /**
  * 把文本按「emoji/符号」与「普通文字」切开分别建 run。
  * 原因：✅❌🔜 这类字符不在微软雅黑里，Word 回退后字形会错（实测变成 ☑/⊠/↔），
@@ -166,137 +148,70 @@ function splitEmojiRuns(text, cell) {
   return runs.length ? runs : [new TextRun({ text, ...base })];
 }
 
-function buildSheetFromHtml(html, ctx) {
-  const parsed = new DOMParser().parseFromString(html, 'text/html');
-  const tableEl = parsed.querySelector('table');
-  if (!tableEl) return null;
+/** 原表可能在列名前另有一行标题。只重复明确标出的表头或统一加粗的列名。 */
+function headerRows(grid) {
+  const first = grid.cells.filter((cell) => cell.r === 0);
+  const label = (cell) => cell.text.trim() && cell.rowSpan === 1;
+  const header = (cells) => cells.length > 1 && cells.every((cell) => label(cell) && (cell.header || cell.bold));
+  if (header(first)) return 1;
+  if (first.every((c) => c.rowSpan === 1) && first.filter(label).length === 1 &&
+      header(grid.cells.filter((cell) => cell.r === 1))) return 2;
+  return 0;
+}
 
-  const trEls = [...tableEl.querySelectorAll('tr')];
-  if (!trEls.length) return null;
-
-  const colEls = [...tableEl.querySelectorAll('colgroup col')];
-  const colCount = Math.max(
-    colEls.length,
-    ...trEls.map((tr) =>
-      [...tr.children].reduce((sum, td) => sum + (Number(td.getAttribute('colspan')) || 1), 0),
-    ),
-  );
-  if (!colCount || colCount > 40) return null;
-
-  // 列数多（≥7）的表格在竖版里每列只有 50~60px，必然折行 —— 放进横向节。
-  // 横向页版心 = 长边 - 左右边距，比竖版宽 40% 左右。
-  const wide = colCount >= 7;
-  const availableTw = wide
-    ? (ctx.landscapeContentWidth ?? ctx.pageContentWidth ?? 10106)
-    : (ctx.pageContentWidth ?? 10106);
-  let widthsPx = colEls.map((c) => Number(c.getAttribute('width')) || 0).filter((w) => w > 0);
-  if (widthsPx.length !== colCount) {
-    widthsPx = Array.from({ length: colCount }, () => Math.round(availableTw / colCount / PX_TO_TWIP));
-  }
-
-  const styleOf = (td) => {
-    const style = td.getAttribute('style') ?? '';
-    const pick = (re) => (style.match(re)?.[1] ?? '').trim();
-    const bg = cssColorToHex(pick(/background-color:\s*([^;]+)/i));
-    const color = cssColorToHex(pick(/[^-]color:\s*([^;]+)/i));
-    const fontSizePt = Number(pick(/font-size:\s*([\d.]+)pt/i)) || 10;
-    const bold = /font-weight:\s*(bold|[6-9]00)/i.test(style);
-    const alignRaw = pick(/text-align:\s*([a-z]+)/i);
-    return { bg, color, fontSizePt, bold, alignRaw };
-  };
-
-  // HTML 表格 → 规整网格：用占位矩阵处理 rowspan/colspan，
-  // 否则合并单元格会让每行 td 数量不一致，Word 里列就错位（实测 11 列变 8 列）。
-  const occupied = Array.from({ length: trEls.length }, () => new Array(colCount).fill(false));
-  const grid = Array.from({ length: trEls.length }, () => new Array(colCount).fill(null));
-  // owner[ri][ci] = 覆盖该位置的「起始单元格」；用于区分「被上方 rowspan 覆盖」与「本来就是空」
-  const owner = Array.from({ length: trEls.length }, () => new Array(colCount).fill(null));
-
-  trEls.forEach((tr, ri) => {
-    let ci = 0;
-    for (const td of [...tr.children]) {
-      if (td.tagName !== 'TD' && td.tagName !== 'TH') continue;
-      while (ci < colCount && occupied[ri][ci]) ci += 1;
-      if (ci >= colCount) break;
-      const colspan = Math.min(Number(td.getAttribute('colspan')) || 1, colCount - ci);
-      const rowspan = Math.min(Number(td.getAttribute('rowspan')) || 1, trEls.length - ri);
-      const st = styleOf(td);
-      const text = (td.textContent ?? '').replace(/\u200b/g, '').trim();
-      grid[ri][ci] = { ...st, text, colspan, rowspan };
-      for (let r = ri; r < ri + rowspan; r += 1) {
-        for (let c = ci; c < ci + colspan; c += 1) {
-          if (!occupied[r]) continue;
-          occupied[r][c] = true;
-          if (!owner[r][c]) owner[r][c] = grid[ri][ci];
-        }
-      }
-      ci += colspan;
+function sheetParagraphs(cell, size) {
+  const lines = [[]];
+  for (const segment of cell.richText ?? [cell]) {
+    const parts = segment.text.split(/\r?\n/);
+    for (const [i, text] of parts.entries()) {
+      if (i) lines.push([]);
+      lines.at(-1).push(...splitEmojiRuns(text, segment));
     }
-  });
+  }
+  return lines.map((children) => new Paragraph({
+    alignment: cell.align,
+    style: STYLE.sheetCellSize(size),
+    children,
+  }));
+}
 
-  const rows = [];
-  for (let ri = 0; ri < grid.length; ri += 1) {
-    const cells = [];
-    for (let ci = 0; ci < colCount; ci += 1) {
-      const cell = grid[ri][ci];
-      // 被上方 rowspan 覆盖：**不再生成单元格**（docx 的 rowSpan 会自动补 vMerge continue，
-      // 这里再补一个就会多出一列 —— 实测 11 列变 12 列）
-      if (!cell && owner[ri][ci]) continue;
+function buildSheetFromHtml(html, ctx) {
+  const grid = parseSheetHtml(html, { maxCols: 40, maxRows: Infinity });
+  if (!grid) return null;
+  const { colCount, rowCount, cells, covered } = grid;
+  const wide = colCount >= 7;
+  const available = (wide ? ctx.landscapeContentWidth : null) ?? ctx.pageContentWidth ?? 10106;
+  const columns = Array.from({ length: colCount }, () => []);
+  const byRow = Array.from({ length: rowCount }, () => []);
+  for (const cell of cells) {
+    if (cell.colSpan === 1 && cell.text.trim()) columns[cell.c].push(cell.text);
+    byRow[cell.r][cell.c] = cell;
+  }
+  const colWidths = computeColumnWidths(columns, available, grid.colsPx, 10);
+  const repeat = headerRows(grid);
+  const rows = byRow.map((row, ri) => {
+    const children = [];
+    for (let ci = 0; ci < colCount; ci++) {
+      // docx 自动补 vMerge，不能再次生成被合并覆盖的单元格。
+      if (covered.has(ri + ',' + ci)) continue;
+      const cell = row[ci];
       if (!cell) {
-        cells.push(new TableCell({ children: [new Paragraph({ style: STYLE.sheetCell, children: [] })] }));
+        children.push(new TableCell({ children: [new Paragraph({ style: STYLE.sheetCell, children: [] })] }));
         continue;
       }
-      const size = Math.max(2, Math.min(1638, Math.round(cell.fontSizePt * 2)));
+      const size = Math.max(2, Math.min(1638, Math.round(cell.sizePt * 2)));
       ctx.sheetSizes.add(size);
-      const align =
-        cell.alignRaw === 'center' ? AlignmentType.CENTER : cell.alignRaw === 'right' ? AlignmentType.RIGHT : undefined;
-      cells.push(
-        new TableCell({
-          ...(cell.colspan > 1 ? { columnSpan: cell.colspan } : {}),
-          ...(cell.rowspan > 1 ? { rowSpan: cell.rowspan } : {}),
-          verticalAlign: VerticalAlign.CENTER,
-          margins: { top: 30, bottom: 30, left: 60, right: 60 },
-          ...(cell.bg ? { shading: { type: ShadingType.CLEAR, fill: cell.bg } } : {}),
-          children: [
-            new Paragraph({
-              alignment: align,
-              style: STYLE.sheetCellSize(size),
-              children: splitEmojiRuns(cell.text, cell),
-            }),
-          ],
-        }),
-      );
+      children.push(new TableCell({
+        ...(cell.colSpan > 1 ? { columnSpan: cell.colSpan } : {}),
+        ...(cell.rowSpan > 1 ? { rowSpan: cell.rowSpan } : {}),
+        verticalAlign: VerticalAlign.CENTER,
+        margins: { top: 30, bottom: 30, left: 60, right: 60 },
+        ...(cell.bg ? { shading: { type: ShadingType.CLEAR, fill: cell.bg } } : {}),
+        children: sheetParagraphs(cell, size),
+      }));
     }
-    if (cells.length) rows.push(new TableRow({ cantSplit: true, children: cells }));
-  }
-  if (!rows.length) return null;
-
-  // 列宽：**直接用 colgroup 的比例**（这正是飞书自己的列宽，等于「样式一致」），
-  // 只做等比映射 + 极小值保护。不要套普通表格的「四字下限」——
-  // 11 列时下限之和会超过版心，把窄列压到 8px（实测过）。
-  const srcSum = widthsPx.reduce((a, b) => a + b, 0) || 1;
-  const colWidths = widthsPx.map((w) => Math.round((w / srcSum) * availableTw));
-
-  // 最小宽度：至少放得下 5 个字（表头「Windows」「模块」不被拆成两行）。
-  // 差额从最宽的列按比例扣，保持整体比例和 = 版心。
-  // 下限要按列数自适应：11 列时「5 个字」的下限之和会超过版心，把所有列拉平。
-  // 取 min(5 字宽, 均分宽 × 0.85)
-  const fiveChar = Math.round(5 * 10 * (96 / 72) * PX_TO_TWIP);
-  const MIN_W = Math.min(fiveChar, Math.floor((availableTw / colCount) * 0.85));
-  for (let i = 0; i < colWidths.length; i += 1) {
-    if (colWidths[i] < MIN_W) {
-      const need = MIN_W - colWidths[i];
-      let pool = 0;
-      for (let j = 0; j < colWidths.length; j += 1) pool += Math.max(0, colWidths[j] - MIN_W);
-      if (pool > 0) {
-        for (let j = 0; j < colWidths.length; j += 1) {
-          const room = Math.max(0, colWidths[j] - MIN_W);
-          colWidths[j] -= Math.floor((need * room) / pool);
-        }
-      }
-      colWidths[i] = MIN_W;
-    }
-  }
+    return new TableRow({ cantSplit: true, tableHeader: ri < repeat || undefined, children });
+  });
 
   const border = { style: BorderStyle.SINGLE, size: 4, color: 'DEE0E3' };
   const table = new Table({
@@ -335,30 +250,24 @@ function buildSheetTable(tsv, ctx) {
   const colCount = Math.max(...rows.map((r) => r.length));
   if (colCount < 1 || colCount > 40 || rows.length > 400) return null;
 
-  // 列宽：与普通表格同一套「尽量不折行」算法；连不可断 token 都放不下就回退截图
   const columnTexts = Array.from({ length: colCount }, (_, ci) => rows.map((r) => (r[ci] ?? '').trim()));
-  const available = ctx.pageContentWidth ?? 10106;
-  const widths = null; // 不再手算列宽，交给 Word AutoFit
-  const sumToken = 0;
-  if (sumToken > available * 1.02) {
-    ctx.report.degraded.push(t('sheetTooWide', ctx.lang)(colCount));
-    return null;
-  }
+  const widths = computeColumnWidths(columnTexts, ctx.pageContentWidth ?? 10106);
+  const titleRow = colCount > 1 && rows[0].filter((text) => text.trim()).length === 1;
 
   const border = { style: BorderStyle.SINGLE, size: 4, color: '000000' };
   const table = new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
     borders: { top: border, bottom: border, left: border, right: border, insideHorizontal: border, insideVertical: border },
-    // 交给 Word 自动调整列宽（同上，手算不如 AutoFit）
+    columnWidths: widths,
+    layout: TableLayoutType.FIXED,
     rows: rows.map(
       (cells, rowIndex) =>
         new TableRow({
           cantSplit: true,
-          ...(rowIndex === 0 ? { tableHeader: true } : {}),
+          tableHeader: rowIndex === 0 || (titleRow && rowIndex === 1) || undefined,
           children: (() => {
             // 首行只有一个非空单元格 → 视为跨列标题（飞书表格常见），合并成一格
-            const filled = cells.filter((c2) => (c2 ?? '').trim()).length;
-            if (rowIndex === 0 && colCount > 1 && filled === 1) {
+            if (rowIndex === 0 && titleRow) {
               const title = (cells.find((c2) => (c2 ?? '').trim()) ?? '').trim();
               return [
                 new TableCell({

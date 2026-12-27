@@ -79,8 +79,13 @@ export function createRenderContext({
     renderChildren(nodes, level = 0) {
       const out = [];
       let list = null;
+      const previousLead = this.mediaLead;
+      let previous;
       for (const node of nodes ?? []) {
         if (!node) continue;
+        this.mediaLead = previous?.type?.startsWith('heading') ||
+          (!previous && ['ordered', 'bullet'].includes(this.byId?.get(node.data?.parent_id)?.type));
+        previous = node;
         if (node.type === 'ordered') {
           if (startsNewOrderedInstance(node, list?.last)) {
             const start = orderedSequence(node) ?? 1;
@@ -95,6 +100,7 @@ export function createRenderContext({
           out.push(...renderNode(node, this, level));
         }
       }
+      this.mediaLead = previousLead;
       return out;
     },
   };

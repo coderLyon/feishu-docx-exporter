@@ -101,6 +101,7 @@ export function renderBullet(node, ctx, level = 0) {
   return [
     new Paragraph({
       children: runsToDocxChildren(runs),
+      keepNext: leadsMedia(node, runs) || undefined,
       numbering: { reference: bulletReference(compactList(ctx)), level: listLevel(level), custom: true },
       // 单元格里的列表要跟随表格字号，否则同一格内 10.5pt 与 12pt 混排
       style: ctx.quoteDepth > 0 ? STYLE.quote : ctx.tableDepth > 0 ? STYLE.tableText : STYLE.listBullet,
@@ -110,6 +111,12 @@ export function renderBullet(node, ctx, level = 0) {
   ];
 }
 
+/** 短引导语与其下的表格、插图同页。 */
+function leadsMedia(node, runs) {
+  return ['image', 'sheet', 'whiteboard', 'diagram', 'mindnote', 'table'].includes(node.children?.[0]?.type)
+    && runs.reduce((n, run) => n + run.text.length, 0) <= 60;
+}
+
 /** 有序列表使用可在 Word 中继续编辑的原生编号。 */
 export function renderOrdered(node, ctx, level = 0, list) {
   const runs = parseAttributedText(node.data?.text);
@@ -117,6 +124,7 @@ export function renderOrdered(node, ctx, level = 0, list) {
   return [
     new Paragraph({
       children: runsToDocxChildren(runs),
+      keepNext: leadsMedia(node, runs) || undefined,
       numbering: {
         reference: orderedNumbering(start, compactList(ctx)),
         instance: list?.instance ?? ++ctx.listInstance,

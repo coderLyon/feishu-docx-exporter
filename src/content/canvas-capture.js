@@ -54,15 +54,15 @@ function paintOutput(width, height) {
 }
 
 /** 画板通常有内容层和交互层。缩小到自己的探测画布再判断是否已经绘制。 */
-function painted(canvas) {
+function paintedPixels(canvas) {
   try {
     const probe = canvas2d(96, 96);
     const ctx = probe.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(canvas, 0, 0, probe.width, probe.height);
     const pixels = ctx.getImageData(0, 0, probe.width, probe.height).data;
-    return pixels.some((value, i) => i % 4 === 3 && value > 8);
+    return pixels.some((value, i) => i % 4 === 3 && value > 8) ? pixels : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -75,7 +75,8 @@ function layersIn(container) {
     if (/auxiliary|overlay|hover|select|tool|mask/i.test(classes)) return 0;
     return /content/i.test(classes) ? 2 : 1;
   };
-  return layers.sort((a, b) => score(b) - score(a) || b.width * b.height - a.width * a.height);
+  return layers.filter((layer) => score(layer) > 0)
+    .sort((a, b) => score(b) - score(a) || b.width * b.height - a.width * a.height);
 }
 
 function localScroller(canvas, container, docScroller, sheet) {
@@ -243,7 +244,7 @@ async function stitchDocumentSheet(frame, wrapper, scroller, deadline, signal) {
       if (!wrapper.isConnected || !current) return null;
       const bounds = wrapper.getBoundingClientRect();
       resized = Math.abs(bounds.height - extent.height) > EPSILON || Math.abs(bounds.width - extent.width) > EPSILON;
-      if (resized || !painted(current)) return null;
+      if (resized || !paintedPixels(current)) return null;
       const rect = current.getBoundingClientRect();
       return {
         image: current,
@@ -268,14 +269,29 @@ export async function captureCanvasBlock(container, docScroller, { deadline, she
   signal?.throwIfAborted();
   let layers;
   let canvas;
-  // 虚拟滚动首次挂载的画布可能仍是占位尺寸。
-  for (const wait of [0, 180, 380, 850]) {
+  // 画板可能先绘制文字，几帧后再补图形。连续采样相同才接受，避免保存半成品。
+  let previous;
+  let unchanged = 0;
+  const waits = sheet ? [0, 180, 380, 850] : [0, ...Array(12).fill(160)];
+  for (const wait of waits) {
     if (wait) await sleep(wait);
     signal?.throwIfAborted();
     if (Date.now() >= deadline || !container.isConnected) return null;
     layers = layersIn(container);
-    canvas = layers.slice(0, 3).find(painted);
-    if (canvas) break;
+    let pixels;
+    const candidate = layers.slice(0, 3).find((layer) => {
+      pixels = paintedPixels(layer);
+      return pixels;
+    });
+    if (sheet && candidate) {
+      canvas = candidate;
+      break;
+    }
+    const stable = candidate && candidate === canvas && pixels.every((v, i) => v === previous[i]);
+    unchanged = stable ? unchanged + 1 : 0;
+    previous = pixels;
+    canvas = candidate;
+    if (unchanged >= 4) break;
   }
 
   const target = canvas ?? layers[0];

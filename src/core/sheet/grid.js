@@ -41,13 +41,34 @@ export function parseStyleDecl(style) {
   return out;
 }
 
+// 飞书将局部文字颜色放在 data-sheet-value 内。仅在片段与可见文本逐字一致时采用。
+function styledParts(td, text, color, bold) {
+  const raw = td.getAttribute('data-sheet-value');
+  if (!raw?.trimStart().startsWith('[')) return null;
+  let parts;
+  try {
+    parts = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parts.every((part) => typeof part?.text === 'string') ||
+      parts.map((part) => part.text).join('') !== text) return null;
+  const runs = parts.map((part) => ({
+    text: part.text,
+    color: cssColorToHex(part.style?.foreColor) ?? color,
+    bold: bold || /\b(bold|[6-9]00)\b/i.test(part.style?.font ?? ''),
+  }));
+  return runs.some((part) => part.color !== color || part.bold !== bold) ? runs : null;
+}
+
 /**
  * @param {string} html 剪贴板 text/html
  * @param {{maxCols?: number, maxRows?: number}} [opts]
  * @returns {null | {
  *   rowCount:number, colCount:number, colsPx:number[],
  *   cells:Array<{r:number,c:number,rowSpan:number,colSpan:number,text:string,
- *     bg:string|null,color:string|null,sizePt:number,bold:boolean,
+ *     bg:string|null,color:string|null,sizePt:number,bold:boolean,header:boolean,
+ *     richText:Array<{text:string,color:string|null,bold:boolean}>|null,
  *     align:'left'|'center'|'right',borderColor:string|null,formatter:string}>,
  *   merges:Array<{r0:number,c0:number,r1:number,c1:number}>,
  *   covered:Set<string>, hasBorder:boolean
@@ -103,7 +124,9 @@ export function parseSheetHtml(html, { maxCols = 100, maxRows = 500 } = {}) {
       const formatter = td.getAttribute('data-formatter') ?? '';
       const type = td.getAttribute('data-type') ?? '';
 
-      const start = { r: ri, c: ci, rowSpan, colSpan, text, bg, color, sizePt, bold, align, borderColor, formatter, type };
+      const header = td.tagName === 'TH' || tr.parentElement.tagName === 'THEAD';
+      const richText = styledParts(td, text, color, bold);
+      const start = { richText, header, r: ri, c: ci, rowSpan, colSpan, text, bg, color, sizePt, bold, align, borderColor, formatter, type };
       cells.push(start);
 
       for (let r = ri; r < ri + rowSpan; r += 1) {

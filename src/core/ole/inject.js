@@ -132,9 +132,9 @@ export async function injectOleObjects(blob, attachments) {
 }
 
 /** 内嵌 Excel 对象的 <w:object>（结构与飞书官方导出一致：package 关系 + Excel.Sheet.12 + 预览图） */
-function xlsxObjectXml({ shapeId, oleRelId, imgRelId, widthPt, heightPt, title }) {
-  const dxa = Math.round(widthPt * 20);
-  const dya = Math.round(heightPt * 20);
+function xlsxObjectXml({ shapeId, oleRelId, imgRelId, widthPt, heightPt, originalSize, title }) {
+  const dxa = Math.round((originalSize?.widthPt ?? widthPt) * 20);
+  const dya = Math.round((originalSize?.heightPt ?? heightPt) * 20);
   return `<w:r><w:object w:dxaOrig="${dxa}" w:dyaOrig="${dya}">
 <v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f">
 <v:stroke joinstyle="miter"/><v:formulas><v:f eqn="if lineDrawn pixelLineWidth 0"/><v:f eqn="sum @0 1 0"/><v:f eqn="sum 0 0 @1"/><v:f eqn="prod @2 1 2"/><v:f eqn="prod @3 21600 pixelWidth"/><v:f eqn="prod @3 21600 pixelHeight"/><v:f eqn="sum @0 0 1"/><v:f eqn="prod @6 1 2"/><v:f eqn="prod @7 21600 pixelWidth"/><v:f eqn="sum @8 21600 0"/><v:f eqn="prod @7 21600 pixelHeight"/><v:f eqn="sum @10 21600 0"/></v:formulas>
@@ -150,7 +150,7 @@ function xlsxObjectXml({ shapeId, oleRelId, imgRelId, widthPt, heightPt, title }
  * 把内嵌表格以「Excel 对象」注入 docx。
  *
  * @param {Blob} blob Packer 产出
- * @param {Array<{index:number, bytes:Uint8Array, name:string, widthPt:number, heightPt:number}>} sheets
+ * @param {Array<{index:number, bytes:Uint8Array, name:string, widthPt:number, heightPt:number, originalSize?:{widthPt:number,heightPt:number}}>} sheets
  */
 export async function injectXlsxObjects(blob, sheets) {
   if (!sheets.length) return { blob, count: 0 };
@@ -182,6 +182,7 @@ export async function injectXlsxObjects(blob, sheets) {
         shapeId,
         oleRelId: oleRel,
         imgRelId: imgRel,
+        originalSize: sh.originalSize,
         widthPt: sh.widthPt,
         heightPt: sh.heightPt,
         title: esc(sh.name),
